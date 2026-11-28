@@ -347,13 +347,6 @@ function ViewerStage({ roomId }: { roomId: string }) {
           </section>
         )}
 
-        {viewer.status === "live" && viewer.muted && (
-          <button className="tap-unmute" type="button" onClick={viewer.unmute}>
-            <SpeakerIcon />
-            Tap to unmute
-          </button>
-        )}
-
         {viewer.status === "live" && (
           <div className="hud">
             <div className="hud-left">
@@ -373,15 +366,14 @@ function ViewerStage({ roomId }: { roomId: string }) {
               <button className="btn btn-ghost" type="button" onClick={copy}>
                 Copy link
               </button>
-              {viewer.hasAudio && !viewer.muted && (
-                <button className="btn btn-ghost" type="button" onClick={viewer.mute}>
-                  Mute
-                </button>
-              )}
-              {viewer.hasAudio && viewer.muted && (
-                <button className="btn btn-ghost" type="button" onClick={viewer.unmute}>
-                  Unmute
-                </button>
+              {viewer.hasAudio && (
+                <Volume
+                  volume={viewer.volume}
+                  muted={viewer.muted}
+                  onVolume={viewer.setVolume}
+                  onMute={viewer.mute}
+                  onUnmute={viewer.unmute}
+                />
               )}
               <button className="btn btn-ghost hide-on-phone" type="button" onClick={fullscreen}>
                 Fullscreen
@@ -397,6 +389,58 @@ function ViewerStage({ roomId }: { roomId: string }) {
 
 // ---------------------------------------------------------------------------
 // Shared chrome
+
+interface VolumeProps {
+  volume: number;
+  muted: boolean;
+  onVolume: (volume: number) => void;
+  onMute: () => void;
+  onUnmute: () => void;
+}
+
+/** Speaker button that toggles mute, next to a slider for the level. */
+function Volume({ volume, muted, onVolume, onMute, onUnmute }: VolumeProps) {
+  const silent = muted || volume === 0;
+  const level = silent ? 0 : volume;
+  // iOS ignores element volume (it always reads back 1), so a slider there would do nothing.
+  const [adjustable, setAdjustable] = useState(false);
+  useEffect(() => {
+    const probe = document.createElement("audio");
+    probe.volume = 0.5;
+    setAdjustable(probe.volume === 0.5);
+  }, []);
+  const toggle = () => {
+    if (!silent) onMute();
+    else if (volume === 0) onVolume(1);
+    else onUnmute();
+  };
+  return (
+    <div className="volume">
+      <button
+        className="btn btn-ghost btn-icon"
+        type="button"
+        onClick={toggle}
+        aria-label={silent ? "Unmute" : "Mute"}
+        title={silent ? "Unmute" : "Mute"}
+      >
+        {silent ? <SpeakerMutedIcon /> : <SpeakerIcon />}
+      </button>
+      {adjustable && (
+        <input
+          className="volume-slider hide-on-phone"
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={level}
+          onChange={(e) => onVolume(Number(e.target.value))}
+          aria-label="Volume"
+          style={{ "--level": `${level * 100}%` } as React.CSSProperties}
+        />
+      )}
+    </div>
+  );
+}
 
 interface WatchersProps {
   viewers: Viewer[];
@@ -575,8 +619,19 @@ function GearIcon() {
 
 function SpeakerIcon() {
   return (
-    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
       <path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4z" />
+    </svg>
+  );
+}
+
+function SpeakerMutedIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M3 9v6h4l5 5V4L7 9H3zm12.6.2 1.4-1.4 2.1 2.1 2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1-1.4 1.4-2.1-2.1-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1z"
+      />
     </svg>
   );
 }

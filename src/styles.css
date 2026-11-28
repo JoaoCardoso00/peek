@@ -294,28 +294,6 @@ button {
   animation: spin 700ms linear infinite;
 }
 
-.tap-unmute {
-  position: absolute;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 18px;
-  border: 0;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.7);
-  color: #fff;
-  font-weight: 600;
-  cursor: pointer;
-  backdrop-filter: blur(8px);
-  animation: rise 220ms var(--ease-out-expo) both;
-  transition: transform 150ms var(--ease-out-quad);
-}
-
-.tap-unmute:active {
-  transform: scale(0.97);
-}
-
 /* HUD over the video, Discord-style bottom bar */
 
 .hud {
@@ -332,6 +310,72 @@ button {
   background: linear-gradient(to top, rgba(0, 0, 0, 0.7), rgba(0, 0, 0, 0));
   opacity: 1;
   transition: opacity 200ms ease;
+}
+
+.btn-icon {
+  width: 36px;
+  padding: 0;
+}
+
+.volume {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.volume-slider {
+  width: 96px;
+  height: 16px;
+  margin: 0 4px 0 0;
+  background: transparent;
+  cursor: pointer;
+  appearance: none;
+}
+
+.volume-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #fff var(--level), rgba(255, 255, 255, 0.25) var(--level));
+}
+
+.volume-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #fff var(--level), rgba(255, 255, 255, 0.25) var(--level));
+}
+
+.volume-slider::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+  appearance: none;
+  transition: transform 120ms var(--ease-out-quad);
+}
+
+.volume-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 120ms var(--ease-out-quad);
+}
+
+.volume-slider:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+.volume-slider:active::-moz-range-thumb {
+  transform: scale(1.25);
+}
+
+.volume-slider:focus-visible {
+  outline: 2px solid var(--blurple);
+  outline-offset: 4px;
+  border-radius: 4px;
 }
 
 .stage.hud-hidden .hud {
@@ -521,7 +565,6 @@ button {
 @media (prefers-reduced-motion: reduce) {
   .panel,
   .connecting,
-  .tap-unmute,
   .popover {
     animation: fade 200ms ease both;
   }
