@@ -260,7 +260,15 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
           const connections = (frame.connections as ViewerConnection[] | undefined) ?? list;
           setViewers(list);
           setStatus("live");
-          for (const viewer of connections) void offerTo(viewer.id);
+          // Also runs after the signaling socket reconnects: drop whoever left meanwhile,
+          // and leave working video alone.
+          const present = new Set(connections.map((c) => c.id));
+          for (const id of [...peersRef.current.keys(), ...pendingRef.current.keys()]) {
+            if (!present.has(id)) closePeer(id);
+          }
+          for (const viewer of connections) {
+            if (peersRef.current.get(viewer.id)?.pc.connectionState !== "connected") void offerTo(viewer.id);
+          }
           return;
         }
         case "viewer-joined":

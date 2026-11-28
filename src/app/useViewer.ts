@@ -8,7 +8,8 @@ import type { Viewer } from "./useHost";
 export type ViewerStatus = "connecting" | "waiting" | "joining" | "live" | "ended" | "error";
 
 const JOIN_TIMEOUT_MS = 12_000;
-const MAX_AUTOMATIC_RETRIES = 1;
+/** Wait before each automatic reconnect. Once they run out, the viewer gets a "Try again" button. */
+const RETRY_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000];
 
 export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoElement | null>) {
   const [status, setStatus] = useState<ViewerStatus>("connecting");
@@ -28,6 +29,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const disconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const joinTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const automaticRetries = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Bumped on every closePeer so an offer still waiting on ICE config knows it was superseded. */
   const generation = useRef(0);
   const volumeRef = useRef(1);
@@ -69,6 +71,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
     disconnectTimer.current = null;
     if (joinTimer.current) clearTimeout(joinTimer.current);
     joinTimer.current = null;
+    if (retryTimer.current) clearTimeout(retryTimer.current);
+    retryTimer.current = null;
   }, []);
 
   /** Rejoin with a fresh connection id so the host sends a new offer. */
@@ -78,7 +82,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
     signal?.close();
     signalRef.current = null;
 
-    if (automatic && automaticRetries.current >= MAX_AUTOMATIC_RETRIES) {
+    if (automatic && automaticRetries.current >= RETRY_DELAYS_MS.length) {
       const hasTurn = hasTurnServer(iceRef.current);
       setError(
         hasTurn
@@ -92,7 +96,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
     automaticRetries.current = automatic ? automaticRetries.current + 1 : 0;
     setError(null);
     setStatus("connecting");
-    connect();
+    const delay = automatic ? RETRY_DELAYS_MS[automaticRetries.current - 1]! : 0;
+    retryTimer.current = setTimeout(connect, delay);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [closePeer]);
 
@@ -203,8 +208,13 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
           setYou(String(frame.you));
           if (frame.live) {
             setStatus((s) => (s === "live" || s === "joining" || s === "error" ? s : "joining"));
+            // The host owes us an offer. If it never comes, reconnect instead of spinning forever.
+            if (!pcRef.current && !joinTimer.current) {
+              joinTimer.current = setTimeout(() => rejoin(true), JOIN_TIMEOUT_MS);
+            }
           } else {
             closePeer();
+            automaticRetries.current = 0;
             setStatus((s) => (s === "ended" ? s : "waiting"));
           }
           return;
@@ -221,6 +231,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
         }
         case "ended":
           closePeer();
+          automaticRetries.current = 0;
           if (videoRef.current) videoRef.current.srcObject = null;
           setStatus("ended");
           return;
@@ -235,7 +246,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
           return;
       }
     },
-    [acceptOffer, closePeer, videoRef]
+    [acceptOffer, closePeer, rejoin, videoRef]
   );
 
   const connect = useCallback(() => {

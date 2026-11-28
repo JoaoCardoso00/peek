@@ -66,9 +66,20 @@ export const MAX_THUMB_BYTES = 120_000;
 const IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_FRAME = 64 * 1024;
 const DISCORD_SYNC_DELAY_MS = 750;
+/** Failed card updates back off 2 s, 4 s, 8 s, 16 s, 32 s, then give up until the next change. */
+export const DISCORD_MAX_RETRIES = 5;
+const DISCORD_RETRY_BASE_MS = 2_000;
+/** How long a host whose connection dropped has to come back before the stream ends. */
+export const HOST_GRACE_MS = 10_000;
+/** Close codes sent on purpose: Stop, a closed or reloaded tab. Anything else is a dropped connection. */
+const DELIBERATE_CLOSE = new Set([1000, 1001, 1005]);
+/** Everything the room's single alarm waits for, each stored as a timestamp. */
+const DEADLINES = ["hostEndsAt", "discordSyncAt", "expiresAt"];
 const VIEWER_KEY = /^[A-Za-z0-9_-]{16,64}$/;
 
 export class RoomDO extends DurableObject<Env> {
+  private arming: Promise<void> = Promise.resolve();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -146,11 +157,36 @@ export class RoomDO extends DurableObject<Env> {
   }
 
   private async endStream(state: RoomState): Promise<void> {
+    await this.ctx.storage.delete("hostEndsAt");
     if (!state.live) return;
     state.live = false;
     await this.save(state);
     for (const { ws } of this.viewerSockets()) this.send(ws, { type: "ended" });
     this.discordChanged();
+  }
+
+  // ---- alarm scheduling ----
+
+  /** Points the alarm at the earliest deadline. Calls run in order so an older read never wins. */
+  private arm(): Promise<void> {
+    this.arming = this.arming
+      .catch(() => undefined)
+      .then(async () => {
+        const deadlines = await this.ctx.storage.get<number>(DEADLINES);
+        if (deadlines.size > 0) await this.ctx.storage.setAlarm(Math.min(...deadlines.values()));
+      });
+    return this.arming;
+  }
+
+  /** Restarts the idle countdown that eventually deletes the room. */
+  private async touch(): Promise<void> {
+    await this.ctx.storage.put("expiresAt", Date.now() + IDLE_TTL_MS);
+    await this.arm();
+  }
+
+  private async due(key: string): Promise<boolean> {
+    const at = await this.ctx.storage.get<number>(key);
+    return at !== undefined && at <= Date.now();
   }
 
   // ---- RPC used by the Worker ----
@@ -175,7 +211,7 @@ export class RoomDO extends DurableObject<Env> {
     state.tokenHash = await hashToken(token);
     state.hostName = safeName(name, "Someone");
     await this.save(state);
-    await this.ctx.storage.setAlarm(Date.now() + IDLE_TTL_MS);
+    await this.touch();
     return true;
   }
 
@@ -273,26 +309,32 @@ export class RoomDO extends DurableObject<Env> {
     await this.handle(ws, att, frame as Record<string, unknown>);
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
-    await this.leave(ws);
+  async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    await this.leave(ws, DELIBERATE_CLOSE.has(code));
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    await this.leave(ws);
+    await this.leave(ws, false);
   }
 
   async alarm(): Promise<void> {
-    if (await this.ctx.storage.get<boolean>("discordSyncDue")) {
-      await this.ctx.storage.delete("discordSyncDue");
-      await this.syncDiscordMessages();
-      await this.ctx.storage.setAlarm(Date.now() + IDLE_TTL_MS);
-      return;
+    if (await this.due("hostEndsAt")) {
+      await this.ctx.storage.delete("hostEndsAt");
+      if (!this.hostSocket()) await this.endStream(await this.state());
     }
-    if (this.ctx.getWebSockets().length === 0) {
-      await this.ctx.storage.deleteAll();
-    } else {
-      await this.ctx.storage.setAlarm(Date.now() + IDLE_TTL_MS);
+    if (await this.due("discordSyncAt")) await this.runDiscordSync();
+
+    const expiresAt = await this.ctx.storage.get<number>("expiresAt");
+    if (expiresAt !== undefined && expiresAt <= Date.now()) {
+      const pending = await this.ctx.storage.get<number>("discordSyncAt");
+      if (this.ctx.getWebSockets().length === 0 && pending === undefined) {
+        await this.ctx.storage.deleteAll();
+        return;
+      }
     }
+    // Rooms created before this deadline existed get a full countdown instead of being deleted.
+    if (expiresAt === undefined || expiresAt <= Date.now()) await this.touch();
+    else await this.arm();
   }
 
   private discordChanged(): void {
@@ -302,27 +344,57 @@ export class RoomDO extends DurableObject<Env> {
   private async scheduleDiscordSync(): Promise<void> {
     const refs = await this.ctx.storage.get<DiscordMessageRef[]>("discordMessages");
     if (!refs?.length || !this.env.DISCORD_BOT_TOKEN) return;
-    await this.ctx.storage.put("discordSyncDue", true);
-    await this.ctx.storage.setAlarm(Date.now() + DISCORD_SYNC_DELAY_MS);
+    await this.ctx.storage.delete("discordAttempts");
+    await this.ctx.storage.put("discordSyncAt", Date.now() + DISCORD_SYNC_DELAY_MS);
+    await this.arm();
   }
 
-  private async syncDiscordMessages(): Promise<void> {
+  private async runDiscordSync(): Promise<void> {
+    await this.ctx.storage.delete("discordSyncAt");
+    const failed = await this.syncDiscordMessages();
+    // A change that arrived while we were waiting on Discord already queued its own update.
+    if ((await this.ctx.storage.get<number>("discordSyncAt")) !== undefined) return;
+    if (failed) {
+      const attempts = ((await this.ctx.storage.get<number>("discordAttempts")) ?? 0) + 1;
+      if (attempts <= DISCORD_MAX_RETRIES) {
+        await this.ctx.storage.put("discordAttempts", attempts);
+        await this.ctx.storage.put("discordSyncAt", Date.now() + DISCORD_RETRY_BASE_MS * 2 ** (attempts - 1));
+        return;
+      }
+    }
+    await this.ctx.storage.delete("discordAttempts");
+    await this.touch();
+  }
+
+  /** Returns true when at least one card should be tried again. */
+  private async syncDiscordMessages(): Promise<boolean> {
     const token = this.env.DISCORD_BOT_TOKEN;
     const refs = (await this.ctx.storage.get<DiscordMessageRef[]>("discordMessages")) ?? [];
-    if (!token || refs.length === 0) return;
+    if (!token || refs.length === 0) return false;
     const snapshot = await this.snapshot();
-    const results = await Promise.all(refs.map((ref) => updateDiscordRoomMessage(ref, snapshot, token)));
-    const kept = refs.filter((_, index) => results[index] !== "gone");
-    if (kept.length !== refs.length) await this.ctx.storage.put("discordMessages", kept);
+    const results = await Promise.all(
+      refs.map((ref) => updateDiscordRoomMessage(ref, snapshot, token).catch(() => "retry" as const))
+    );
+    const gone = new Set(refs.filter((_, index) => results[index] === "gone").map((ref) => ref.messageId));
+    if (gone.size > 0) {
+      // Read again: a new card may have been linked in the meantime.
+      const latest = (await this.ctx.storage.get<DiscordMessageRef[]>("discordMessages")) ?? [];
+      await this.ctx.storage.put("discordMessages", latest.filter((ref) => !gone.has(ref.messageId)));
+    }
+    return results.includes("retry");
   }
 
-  private async leave(ws: WebSocket): Promise<void> {
+  private async leave(ws: WebSocket, deliberate: boolean): Promise<void> {
     const att = this.attachment(ws);
     if (!att) return;
     if (att.role === "host") {
       if (!att.verified) return;
       ws.serializeAttachment({ role: "host", verified: false } satisfies HostAttachment);
-      await this.endStream(await this.state());
+      const state = await this.state();
+      if (deliberate) return this.endStream(state);
+      if (!state.live) return;
+      await this.ctx.storage.put("hostEndsAt", Date.now() + HOST_GRACE_MS);
+      await this.arm();
       return;
     }
     // The closed socket is already gone from getWebSockets(), so lists are fresh.
@@ -357,11 +429,11 @@ export class RoomDO extends DurableObject<Env> {
         state.hostName = safeName(frame.name, state.hostName);
         const session = String(frame.session ?? "");
         state.session = SESSION.test(session) ? session : Date.now().toString(36);
-        await this.ctx.storage.delete(["thumb", "discordThumbSession"]);
+        await this.ctx.storage.delete(["thumb", "discordThumbSession", "hostEndsAt"]);
         state.live = true;
         state.startedAt = Date.now();
         await this.save(state);
-        await this.ctx.storage.setAlarm(Date.now() + IDLE_TTL_MS);
+        await this.touch();
         this.send(ws, { type: "hosted", viewers: this.viewers(), connections: this.viewerConnections() });
         for (const viewer of this.viewerSockets()) {
           this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
