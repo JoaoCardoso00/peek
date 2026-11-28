@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { VolumeBooster } from "./boost";
 import { getName, getOrCreateViewerKey, getVolume, setName as persistName, setVolume as persistVolume } from "./identity";
 import { CandidateQueue, fetchIceServers, hasTurnServer } from "./rtc";
 import { Signal, signalUrl, type Frame } from "./signal";
@@ -29,9 +30,32 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const automaticRetries = useRef(0);
   /** Bumped on every closePeer so an offer still waiting on ICE config knows it was superseded. */
   const generation = useRef(0);
+  const volumeRef = useRef(1);
+  /** What the viewer chose. The element is also muted while the booster plays instead of it. */
+  const mutedRef = useRef(false);
+  const boosterRef = useRef<VolumeBooster | null>(null);
+
+  /** Routes sound through the element up to 100%, and through the booster above it. */
+  const applyOutput = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const level = volumeRef.current;
+    const stream = video.srcObject as MediaStream | null;
+    if (!mutedRef.current && level > 1 && stream?.getAudioTracks().length) {
+      boosterRef.current ??= new VolumeBooster(() => applyOutput());
+      if (boosterRef.current.play(stream, level)) {
+        video.muted = true;
+        return;
+      }
+    }
+    boosterRef.current?.stop();
+    video.volume = Math.min(1, level);
+    video.muted = mutedRef.current;
+  }, [videoRef]);
 
   const closePeer = useCallback((clearCandidates = true) => {
     generation.current += 1;
+    boosterRef.current?.stop();
     const pc = pcRef.current;
     if (pc) {
       pc.ontrack = null;
@@ -87,18 +111,25 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
         audioTrack.addEventListener("unmute", syncAudio);
       }
       syncAudio();
+      boosterRef.current?.stop();
+      mutedRef.current = false;
+      video.volume = Math.min(1, volumeRef.current);
       video.muted = false;
       video.play().then(
-        () => setMuted(false),
+        () => {
+          setMuted(false);
+          applyOutput();
+        },
         () => {
           // Autoplay with sound was blocked. Play silently; the volume control unmutes.
+          mutedRef.current = true;
           video.muted = true;
           setMuted(true);
           void video.play().catch(() => undefined);
         }
       );
     },
-    [videoRef]
+    [applyOutput, videoRef]
   );
 
   const acceptOffer = useCallback(
@@ -223,7 +254,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
 
   useEffect(() => {
     setNameState(getName());
-    setVolumeState(getVolume());
+    volumeRef.current = getVolume();
+    setVolumeState(volumeRef.current);
     let cancelled = false;
     void fetchIceServers(roomId).then((ice) => {
       if (cancelled) return;
@@ -241,29 +273,47 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const unmute = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.muted = false;
-    void video.play().then(() => setMuted(false)).catch(() => undefined);
-  }, [videoRef]);
+    mutedRef.current = false;
+    applyOutput();
+    void video.play().then(
+      () => setMuted(false),
+      () => {
+        mutedRef.current = true;
+      }
+    );
+  }, [applyOutput, videoRef]);
 
+  // A saved boost can only start after the viewer interacts with the page.
   useEffect(() => {
-    if (videoRef.current) videoRef.current.volume = volume;
-  }, [videoRef, volume]);
+    const retryBoost = () => {
+      if (volumeRef.current > 1) applyOutput();
+    };
+    document.addEventListener("pointerdown", retryBoost);
+    document.addEventListener("keydown", retryBoost);
+    return () => {
+      document.removeEventListener("pointerdown", retryBoost);
+      document.removeEventListener("keydown", retryBoost);
+      boosterRef.current?.close();
+      boosterRef.current = null;
+    };
+  }, [applyOutput]);
 
   const setVolume = useCallback(
     (value: number) => {
       persistVolume(value);
+      volumeRef.current = value;
       setVolumeState(value);
-      if (value > 0 && videoRef.current?.muted) unmute();
+      if (value > 0 && mutedRef.current) unmute();
+      else applyOutput();
     },
-    [unmute, videoRef]
+    [applyOutput, unmute]
   );
 
   const mute = useCallback(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.muted = true;
+    mutedRef.current = true;
     setMuted(true);
-  }, [videoRef]);
+    applyOutput();
+  }, [applyOutput]);
 
   const setName = useCallback((value: string) => {
     persistName(value);

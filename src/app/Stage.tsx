@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { createHome, tokenFor, type StreamSettings } from "./identity";
+import { MAX_VOLUME, createHome, tokenFor, type StreamSettings } from "./identity";
 import { getDisplayMediaSupported, listAudioInputs, requestAudioAccess, type AudioInput } from "./rtc";
 import { useHost, type Viewer } from "./useHost";
 import { useViewer } from "./useViewer";
@@ -492,6 +492,10 @@ function Volume({ volume, muted, onVolume, onMute, onUnmute }: VolumeProps) {
     else if (volume === 0) onVolume(1);
     else onUnmute();
   };
+  // Dragging sticks to 100%; arrow keys still step through it.
+  const dragging = useRef(false);
+  const change = (next: number) => onVolume(dragging.current && Math.abs(next - 1) <= 0.04 ? 1 : next);
+  const percent = `${Math.round(level * 100)}%`;
   return (
     <div className="volume">
       <button
@@ -504,17 +508,28 @@ function Volume({ volume, muted, onVolume, onMute, onUnmute }: VolumeProps) {
         {silent ? <SpeakerMutedIcon /> : <SpeakerIcon />}
       </button>
       {adjustable && (
-        <input
-          className="volume-slider hide-on-phone"
-          type="range"
-          min={0}
-          max={1}
-          step={0.01}
-          value={level}
-          onChange={(e) => onVolume(Number(e.target.value))}
-          aria-label="Volume"
-          style={{ "--level": `${level * 100}%` } as React.CSSProperties}
-        />
+        <>
+          <span className="volume-range hide-on-phone">
+            <input
+              className="volume-slider"
+              type="range"
+              min={0}
+              max={MAX_VOLUME}
+              step={0.01}
+              value={level}
+              onChange={(e) => change(Number(e.target.value))}
+              onPointerDown={() => (dragging.current = true)}
+              onPointerUp={() => (dragging.current = false)}
+              onPointerCancel={() => (dragging.current = false)}
+              aria-label="Volume"
+              aria-valuetext={percent}
+              style={{ "--level": `${(level / MAX_VOLUME) * 100}%` } as React.CSSProperties}
+            />
+          </span>
+          <span className={`volume-value hide-on-phone${level > 1 ? " is-boosted" : ""}`} aria-hidden="true">
+            {percent}
+          </span>
+        </>
       )}
     </div>
   );

@@ -131,9 +131,12 @@ export function setSettings(settings: StreamSettings): void {
 
 const VOLUME_KEY = "peek.volume";
 
+/** 1 is the stream's own level; anything above is boosted. */
+export const MAX_VOLUME = 2;
+
 export function getVolume(): number {
   const value = Number(localStorage.getItem(VOLUME_KEY) ?? "1");
-  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+  return Number.isFinite(value) ? Math.min(MAX_VOLUME, Math.max(0, value)) : 1;
 }
 
 export function setVolume(volume: number): void {

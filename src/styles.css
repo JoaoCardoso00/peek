@@ -323,13 +323,47 @@ button {
   gap: 10px;
 }
 
+.volume-range {
+  position: relative;
+  display: inline-flex;
+}
+
+/* Tick at the middle of the track: 100% */
+.volume-range::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
 .volume-slider {
-  width: 96px;
+  position: relative;
+  width: 128px;
   height: 16px;
-  margin: 0 4px 0 0;
+  margin: 0;
   background: transparent;
   cursor: pointer;
   appearance: none;
+}
+
+.volume-value {
+  min-width: 4ch;
+  margin-left: -2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+.volume-value.is-boosted {
+  color: var(--text);
 }
 
 .volume-slider::-webkit-slider-runnable-track {
