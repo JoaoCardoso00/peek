@@ -6,6 +6,8 @@ export interface RoomSnapshot {
   session: string;
   viewers: number;
   hasThumb: boolean;
+  /** Discord photo of whoever ran /share. Absent for rooms made in the browser. */
+  avatarUrl?: string;
 }
 
 export interface PageMeta {

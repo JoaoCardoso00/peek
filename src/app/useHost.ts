@@ -10,7 +10,6 @@ import {
   fetchIceServers,
   preferScreenCodecs,
   resolveOptimize,
-  snapshotFrame,
   tuneSender,
   videoConstraints
 } from "./rtc";
@@ -28,8 +27,6 @@ interface ViewerConnection {
 
 export type HostStatus = "idle" | "starting" | "live";
 
-const THUMB_INTERVAL_MS = 12_000;
-const THUMB_MAX_BYTES = 120_000;
 const AUDIO_UNAVAILABLE = "The selected audio device isn't available, so viewers hear nothing. Check Settings.";
 const AUDIO_LOST = "The audio source stopped, so viewers hear nothing. Check Settings.";
 
@@ -59,7 +56,6 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
   const settingsRef = useRef<StreamSettings>(DEFAULT_SETTINGS);
   const signalRef = useRef<Signal | null>(null);
   const peersRef = useRef<Map<string, Peer>>(new Map());
-  const thumbTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   /** Offers still waiting on ICE config, so a viewer that leaves meanwhile gets none. */
   const pendingRef = useRef<Map<string, symbol>>(new Map());
   const onTrackEnded = useRef<() => void>(() => undefined);
@@ -173,8 +169,6 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       for (const id of [...peersRef.current.keys()]) closePeer(id);
       releaseStream(streamRef.current);
       streamRef.current = null;
-      if (thumbTimer.current) clearInterval(thumbTimer.current);
-      thumbTimer.current = null;
       if (videoRef.current) videoRef.current.srcObject = null;
       setViewers([]);
       setHasAudioTrack(false);
@@ -184,18 +178,6 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     },
     [closePeer, releaseStream, videoRef]
   );
-
-  const uploadThumb = useCallback(async () => {
-    const video = videoRef.current;
-    if (!video) return;
-    const blob = await snapshotFrame(video, THUMB_MAX_BYTES);
-    if (!blob) return;
-    await fetch(`/t/${roomId}/thumb.jpg`, {
-      method: "PUT",
-      headers: { "Content-Type": "image/jpeg", "x-peek-token": token },
-      body: blob
-    }).catch(() => undefined);
-  }, [roomId, token, videoRef]);
 
   /** Tells the host when an unplugged device (or closed app) takes the sound away. */
   const watchAudio = useCallback((stream: MediaStream, track: MediaStreamTrack) => {
@@ -263,9 +245,8 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         videoRef.current.muted = true;
         void videoRef.current.play().catch(() => undefined);
       }
-      setTimeout(() => void uploadThumb(), 1000);
     },
-    [stop, uploadThumb, videoRef, watchAudio]
+    [stop, videoRef, watchAudio]
   );
 
   const handleFrame = useCallback(
@@ -364,9 +345,8 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     signalRef.current = signal;
     signal.connect();
 
-    thumbTimer.current = setInterval(() => void uploadThumb(), THUMB_INTERVAL_MS);
     return { started: true, copied };
-  }, [adoptStream, handleFrame, roomId, token, uploadThumb]);
+  }, [adoptStream, handleFrame, roomId, token]);
 
   /**
    * Swap what's being captured (other monitor, a window, a tab) while viewers keep watching.

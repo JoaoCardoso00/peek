@@ -287,23 +287,3 @@ export async function requestAudioAccess(): Promise<boolean> {
   }
 }
 
-/** Grabs the current frame as a small JPEG for the link preview. Returns null until video has data. */
-export async function snapshotFrame(video: HTMLVideoElement, maxBytes: number): Promise<Blob | null> {
-  if (video.readyState < 2 || video.videoWidth === 0) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 360;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  const scale = Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-  const w = Math.round(video.videoWidth * scale);
-  const h = Math.round(video.videoHeight * scale);
-  ctx.drawImage(video, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-  for (const quality of [0.6, 0.4, 0.25]) {
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-    if (blob && blob.size <= maxBytes) return blob;
-  }
-  return null;
-}

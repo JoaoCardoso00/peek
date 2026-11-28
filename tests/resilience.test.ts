@@ -86,6 +86,17 @@ describe("host connection drops", () => {
   });
 });
 
+describe("sharer's photo", () => {
+  it("stays with the room after the host goes live", async () => {
+    const room = "photoroom";
+    const avatarUrl = "https://cdn.discordapp.com/avatars/1/abc.png?size=128";
+    await stubFor(room).createFromDiscord(TOKEN, "Owner", avatarUrl);
+    expect((await stubFor(room).snapshot()).avatarUrl).toBe(avatarUrl);
+    await goLive(room);
+    expect(await stubFor(room).snapshot()).toMatchObject({ live: true, avatarUrl });
+  });
+});
+
 describe("idle cleanup", () => {
   it("keeps a room until its countdown is over", async () => {
     const room = "notyetidle";

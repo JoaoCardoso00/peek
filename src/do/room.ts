@@ -39,6 +39,7 @@ interface RoomState {
   live: boolean;
   session: string;
   startedAt: number | null;
+  avatarUrl?: string;
 }
 
 type HostAttachment = { role: "host"; verified: boolean };
@@ -201,16 +202,18 @@ export class RoomDO extends DurableObject<Env> {
       started: state.startedAt !== null,
       session: state.session,
       viewers: this.viewers().length,
-      hasThumb
+      hasThumb,
+      avatarUrl: state.avatarUrl
     };
   }
 
-  async createFromDiscord(token: string, name: string): Promise<boolean> {
+  async createFromDiscord(token: string, name: string, avatarUrl?: string): Promise<boolean> {
     if (!TOKEN.test(token)) return false;
     const state = await this.state();
     if (state.tokenHash !== null) return false;
     state.tokenHash = await hashToken(token);
     state.hostName = safeName(name, "Someone");
+    state.avatarUrl = avatarUrl;
     await this.save(state);
     await this.touch();
     return true;

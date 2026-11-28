@@ -5,8 +5,11 @@ const DISCORD_API = "https://discord.com/api/v10";
 const EPHEMERAL = 1 << 6;
 
 interface DiscordUser {
+  id?: string;
   username?: string;
   global_name?: string | null;
+  discriminator?: string;
+  avatar?: string | null;
 }
 
 interface DiscordInteraction {
@@ -17,7 +20,7 @@ interface DiscordInteraction {
   guild_id?: string;
   channel_id?: string;
   data?: { name?: string };
-  member?: { nick?: string | null; user?: DiscordUser };
+  member?: { nick?: string | null; avatar?: string | null; user?: DiscordUser };
   user?: DiscordUser;
 }
 
@@ -84,7 +87,7 @@ async function createShare(
   const claimUrl = `${origin}/claim/${roomId}#${token}`;
   const name = interactionName(interaction);
   const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
-  const created = await room.createFromDiscord(token, name);
+  const created = await room.createFromDiscord(token, name, discordAvatarUrl(interaction));
   if (!created) return ephemeral("Keep could not create the room. Run `/share` again.");
 
   background(publishRoom(interaction, bindings, roomId, roomUrl));
@@ -143,11 +146,8 @@ async function editPrivateReply(interaction: DiscordInteraction, content: string
 }
 
 export function discordRoomMessage(snapshot: RoomSnapshot, roomUrl: string) {
-  const title = snapshot.live
-    ? `${snapshot.hostName} is sharing their screen`
-    : snapshot.started
-      ? `${snapshot.hostName}'s stream ended`
-      : `${snapshot.hostName} is getting ready to share`;
+  // The name sits above, next to the photo, so the title only carries the state.
+  const title = snapshot.live ? "Is sharing their screen" : snapshot.started ? "Stream ended" : "Getting ready to share";
   const description = snapshot.live
     ? snapshot.viewers === 1
       ? "1 person watching"
@@ -155,19 +155,15 @@ export function discordRoomMessage(snapshot: RoomSnapshot, roomUrl: string) {
     : snapshot.started
       ? "They can start again from the same private link."
       : "Waiting for the stream to start.";
-  const origin = new URL(roomUrl).origin;
-  const image = snapshot.hasThumb
-    ? `${origin}/t/${new URL(roomUrl).pathname.split("/").pop()}/thumb.jpg?v=${snapshot.session}`
-    : `${origin}/banner.png`;
 
   return {
     embeds: [
       {
+        author: { name: snapshot.hostName, icon_url: snapshot.avatarUrl },
         title,
         description,
         url: roomUrl,
         color: snapshot.live ? 0xda373c : snapshot.started ? 0x4e5058 : 0x5865f2,
-        image: { url: image },
         footer: { text: "keep" }
       }
     ],
@@ -214,6 +210,22 @@ export async function verifyDiscordSignature(headers: Headers, body: string, pub
 function interactionName(interaction: DiscordInteraction): string {
   const user = interaction.member?.user ?? interaction.user;
   return safeName(interaction.member?.nick ?? user?.global_name ?? user?.username, "Someone");
+}
+
+/** The photo Discord shows for this person here: server avatar, then profile avatar, then the default one. */
+export function discordAvatarUrl(interaction: Pick<DiscordInteraction, "guild_id" | "member" | "user">): string | undefined {
+  const user = interaction.member?.user ?? interaction.user;
+  if (!user?.id || !/^\d+$/.test(user.id)) return undefined;
+  const cdn = "https://cdn.discordapp.com";
+  const serverAvatar = interaction.member?.avatar;
+  if (serverAvatar && interaction.guild_id) {
+    return `${cdn}/guilds/${interaction.guild_id}/users/${user.id}/avatars/${serverAvatar}.png?size=128`;
+  }
+  if (user.avatar) return `${cdn}/avatars/${user.id}/${user.avatar}.png?size=128`;
+  // Accounts that still have a #1234 tag pick their default color differently.
+  const legacy = Number(user.discriminator ?? "0");
+  const index = legacy > 0 ? legacy % 5 : Number((BigInt(user.id) >> 22n) % 6n);
+  return `${cdn}/embed/avatars/${index}.png`;
 }
 
 function publicOrigin(request: Request, configured?: string): string {
