@@ -193,7 +193,8 @@ export class RoomDO extends DurableObject<Env> {
 
   async snapshot(): Promise<RoomSnapshot> {
     const state = await this.state();
-    const hasThumb = (await this.ctx.storage.get<ArrayBuffer>("thumb")) !== undefined;
+    // Written and deleted together with "thumb", without reading the whole image back.
+    const hasThumb = (await this.ctx.storage.get<string>("discordThumbSession")) !== undefined;
     return {
       hostName: state.hostName,
       live: state.live,

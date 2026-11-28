@@ -7,22 +7,39 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" }
 ];
 
-let iceCache: RTCIceServer[] | null = null;
+/** TURN credentials last two hours; reusing them this long leaves every new connection 90 minutes or more. */
+const ICE_REUSE_MS = 30 * 60 * 1000;
+let iceCache: { roomId: string; at: number; servers: RTCIceServer[] } | null = null;
+const icePending = new Map<string, Promise<RTCIceServer[]>>();
 
-export async function fetchIceServers(roomId: string, force = false): Promise<RTCIceServer[]> {
-  if (iceCache && !force) return iceCache;
-  try {
-    const url = new URL("/api/ice", window.location.href);
-    url.searchParams.set("room", roomId);
-    // Offers wait on this request, so a hung one must not stall the connection.
-    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`ICE endpoint returned ${response.status}`);
-    const body = (await response.json()) as { iceServers?: RTCIceServer[] };
-    iceCache = body.iceServers?.length ? body.iceServers : DEFAULT_ICE_SERVERS;
-  } catch {
-    iceCache = DEFAULT_ICE_SERVERS;
+/** `fresh` skips the saved credentials, for retrying after a connection failed. */
+export function fetchIceServers(roomId: string, fresh = false): Promise<RTCIceServer[]> {
+  const saved = iceCache?.roomId === roomId && Date.now() - iceCache.at < ICE_REUSE_MS ? iceCache.servers : null;
+  if (saved && !fresh) return Promise.resolve(saved);
+  // Viewers joining together share one request.
+  let pending = icePending.get(roomId);
+  if (!pending) {
+    pending = requestIceServers(roomId)
+      .then((servers) => {
+        // STUN-only answers are never saved: the room may not be live yet.
+        iceCache = hasTurnServer(servers) ? { roomId, at: Date.now(), servers } : null;
+        return servers;
+      })
+      .catch(() => saved ?? DEFAULT_ICE_SERVERS)
+      .finally(() => icePending.delete(roomId));
+    icePending.set(roomId, pending);
   }
-  return iceCache;
+  return pending;
+}
+
+async function requestIceServers(roomId: string): Promise<RTCIceServer[]> {
+  const url = new URL("/api/ice", window.location.href);
+  url.searchParams.set("room", roomId);
+  // Offers wait on this request, so a hung one must not stall the connection.
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+  if (!response.ok) throw new Error(`ICE endpoint returned ${response.status}`);
+  const body = (await response.json()) as { iceServers?: RTCIceServer[] };
+  return body.iceServers?.length ? body.iceServers : DEFAULT_ICE_SERVERS;
 }
 
 export function hasTurnServer(servers: RTCIceServer[]): boolean {
@@ -32,15 +49,46 @@ export function hasTurnServer(servers: RTCIceServer[]): boolean {
   });
 }
 
+/** Opus is negotiated as 32 kbps mono unless the receiver asks for more. Shared game and video sound needs both channels. */
+export function withStereoAudio(sdp: string): string {
+  const wanted = [
+    ["stereo", "1"],
+    ["sprop-stereo", "1"],
+    ["maxaveragebitrate", "160000"]
+  ] as const;
+  const payloads = [...sdp.matchAll(/^a=rtpmap:(\d+) opus\//gim)].map((match) => match[1]);
+  return payloads.reduce<string>(
+    (result, payload) =>
+      result.replace(new RegExp(`^a=fmtp:${payload} .*$`, "m"), (line) =>
+        wanted.reduce(
+          (next, [key, value]) => (new RegExp(`[ ;]${key}=`).test(next) ? next : `${next};${key}=${value}`),
+          line
+        )
+      ),
+    sdp
+  );
+}
+
+/** Upload shared by every connection: up to four get the full 8 Mbps, ten get 3.2 Mbps each. */
+export const UPLOAD_BUDGET = 32_000_000;
+
+export function bitratePerViewer(connections: number): number {
+  return Math.min(VIDEO_MAX_BITRATE, Math.floor(UPLOAD_BUDGET / Math.max(1, connections)));
+}
+
 /**
- * Screen content compresses much better with VP9/AV1 than VP8, and H264 keeps
- * hardware decoders busy on phones. Keep the browser's list, just reorder it.
+ * Text compresses best with VP9. For motion, H264 takes far less encoding time per
+ * viewer, which leaves more of the processor to the game. Keep the browser's list,
+ * just reorder it.
  */
-export function preferScreenCodecs(transceiver: RTCRtpTransceiver): void {
+export function preferScreenCodecs(transceiver: RTCRtpTransceiver, mode: "motion" | "detail"): void {
   try {
     const caps = RTCRtpSender.getCapabilities("video");
     if (!caps || typeof transceiver.setCodecPreferences !== "function") return;
-    const order = ["video/VP9", "video/H264", "video/AV1", "video/VP8"];
+    const order =
+      mode === "motion"
+        ? ["video/H264", "video/VP9", "video/AV1", "video/VP8"]
+        : ["video/VP9", "video/H264", "video/AV1", "video/VP8"];
     const rank = (codec: RTCRtpCodec) => {
       const index = order.indexOf(codec.mimeType);
       return index === -1 ? order.length : index;
@@ -130,14 +178,22 @@ export function applyContentHint(track: MediaStreamTrack, optimize: Optimize): v
   track.contentHint = resolveOptimize(track, optimize);
 }
 
-export async function applyDegradation(sender: RTCRtpSender, mode: "motion" | "detail"): Promise<void> {
-  try {
-    const params = sender.getParameters();
-    params.degradationPreference = mode === "motion" ? "maintain-framerate" : "maintain-resolution";
-    await sender.setParameters(params);
-  } catch {
-    // Not supported here; contentHint is the fallback.
-  }
+const tuning = new WeakMap<RTCRtpSender, Promise<void>>();
+
+/** Calls for one sender run in order: overlapping setParameters calls reject each other. */
+export function tuneSender(sender: RTCRtpSender, mode: "motion" | "detail", maxBitrate: number): Promise<void> {
+  const next = (tuning.get(sender) ?? Promise.resolve()).then(async () => {
+    try {
+      const params = sender.getParameters();
+      params.degradationPreference = mode === "motion" ? "maintain-framerate" : "maintain-resolution";
+      for (const encoding of params.encodings) encoding.maxBitrate = maxBitrate;
+      await sender.setParameters(params);
+    } catch {
+      // Not supported here; contentHint is the fallback.
+    }
+  });
+  tuning.set(sender, next);
+  return next;
 }
 
 export async function captureScreen(settings: StreamSettings): Promise<MediaStream> {
@@ -169,6 +225,17 @@ export async function captureScreen(settings: StreamSettings): Promise<MediaStre
   const audio = stream.getAudioTracks()[0];
   if (audio) audio.enabled = settings.audio;
   return stream;
+}
+
+/** What to tell the host when a capture fails. Null when they simply closed the picker. */
+export function captureErrorMessage(err: unknown): string | null {
+  const { name = "Error", message = String(err) } = (err ?? {}) as Partial<Error>;
+  // The same name covers a cancelled picker and an operating system that blocks capture.
+  if (name === "NotAllowedError" && !/system/i.test(message)) return null;
+  const hint = /audio/i.test(message)
+    ? " Share without system audio, share a browser tab, or pick a device under Audio source."
+    : "";
+  return `Couldn't start the capture (${name}: ${message}).${hint}`;
 }
 
 /** Opens one input device without the voice processing browsers apply to microphones. Null if unavailable. */

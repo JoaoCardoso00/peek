@@ -2,15 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_SETTINGS, getName, getSettings, setName as persistName, setSettings as persistSettings, type StreamSettings } from "./identity";
 import {
   CandidateQueue,
-  VIDEO_MAX_BITRATE,
   applyContentHint,
-  applyDegradation,
+  bitratePerViewer,
   captureAudioDevice,
+  captureErrorMessage,
   captureScreen,
   fetchIceServers,
   preferScreenCodecs,
   resolveOptimize,
   snapshotFrame,
+  tuneSender,
   videoConstraints
 } from "./rtc";
 import { Signal, signalUrl, type Frame } from "./signal";
@@ -37,10 +38,9 @@ interface Peer {
   queue: CandidateQueue;
 }
 
-/** The user closed the picker. Not an error worth showing. */
-function pickerCancelled(err: unknown): boolean {
-  return err instanceof DOMException && err.name === "NotAllowedError";
-}
+/** A capture that dies this quickly failed to start; the host didn't stop it. */
+const EARLY_END_MS = 3_000;
+const CAPTURE_ENDED_EARLY = "The browser ended the capture right after it started. Try sharing without system audio.";
 
 export function useHost(roomId: string, token: string, videoRef: React.RefObject<HTMLVideoElement | null>) {
   const [status, setStatus] = useState<HostStatus>("idle");
@@ -73,15 +73,32 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
 
   const link = typeof window === "undefined" ? "" : `${window.location.origin}/s/${roomId}${session ? `?v=${session}` : ""}`;
 
-  const closePeer = useCallback((id: string) => {
-    pendingRef.current.delete(id);
-    const peer = peersRef.current.get(id);
-    if (!peer) return;
-    peer.pc.onicecandidate = null;
-    peer.pc.onconnectionstatechange = null;
-    peer.pc.close();
-    peersRef.current.delete(id);
+  /** Reapplies per-connection limits: the upload is shared, so each join or leave changes the ceiling. */
+  const tuneSenders = useCallback(() => {
+    const video = streamRef.current?.getVideoTracks()[0];
+    if (!video) return;
+    const mode = resolveOptimize(video, settingsRef.current.optimize);
+    const maxBitrate = bitratePerViewer(peersRef.current.size);
+    for (const { pc } of peersRef.current.values()) {
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind === "video") void tuneSender(sender, mode, maxBitrate);
+      }
+    }
   }, []);
+
+  const closePeer = useCallback(
+    (id: string) => {
+      pendingRef.current.delete(id);
+      const peer = peersRef.current.get(id);
+      if (!peer) return;
+      peer.pc.onicecandidate = null;
+      peer.pc.onconnectionstatechange = null;
+      peer.pc.close();
+      peersRef.current.delete(id);
+      tuneSenders();
+    },
+    [tuneSenders]
+  );
 
   const offerTo = useCallback(
     async (viewerId: string) => {
@@ -93,7 +110,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       // the room is live, and they expire during long streams.
       const ticket = Symbol();
       pendingRef.current.set(viewerId, ticket);
-      const iceServers = await fetchIceServers(roomId, true);
+      const iceServers = await fetchIceServers(roomId);
       if (pendingRef.current.get(viewerId) !== ticket) return;
       pendingRef.current.delete(viewerId);
       // Read the stream after the wait: it may have been stopped or swapped.
@@ -110,9 +127,9 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         const transceiver = pc.addTransceiver(video, {
           direction: "sendonly",
           streams: [stream],
-          sendEncodings: [{ maxBitrate: VIDEO_MAX_BITRATE }]
+          sendEncodings: [{ maxBitrate: bitratePerViewer(peersRef.current.size) }]
         });
-        preferScreenCodecs(transceiver);
+        preferScreenCodecs(transceiver, resolveOptimize(video, settingsRef.current.optimize));
       }
       // Always negotiate an audio sender, even with no audio track yet, so "Change source"
       // can add audio later with replaceTrack instead of a full renegotiation.
@@ -131,16 +148,13 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         signal.send({ type: "signal", to: viewerId, data: { sdp: pc.localDescription } });
-        if (video) {
-          const sender = pc.getSenders().find((s) => s.track === video);
-          if (sender) void applyDegradation(sender, resolveOptimize(video, settingsRef.current.optimize));
-        }
+        tuneSenders();
       } catch (err) {
         console.error("offer failed", err);
         closePeer(viewerId);
       }
     },
-    [closePeer, roomId]
+    [closePeer, roomId, tuneSenders]
   );
 
   const releaseStream = useCallback((stream: MediaStream | null) => {
@@ -237,8 +251,10 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       const video = stream.getVideoTracks()[0];
       if (video) {
         // The browser's own "Stop sharing" bar ends the track; treat that as Stop.
+        const adoptedAt = Date.now();
         onTrackEnded.current = () => {
-          if (streamRef.current === stream) stop();
+          if (streamRef.current !== stream) return;
+          stop(Date.now() - adoptedAt < EARLY_END_MS ? CAPTURE_ENDED_EARLY : undefined);
         };
         video.addEventListener("ended", onTrackEnded.current);
       }
@@ -327,7 +343,11 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
 
     setStatus("starting");
     const stream = await captureScreen(settingsRef.current).catch((err: unknown) => {
-      if (!pickerCancelled(err)) console.error(err);
+      const failure = captureErrorMessage(err);
+      if (failure) {
+        console.error(err);
+        setError(failure);
+      }
       return null;
     });
     if (!stream) {
@@ -359,7 +379,12 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     try {
       next = await captureScreen(settingsRef.current);
     } catch (err) {
-      if (!pickerCancelled(err)) console.error(err);
+      const failure = captureErrorMessage(err);
+      if (failure) {
+        console.error(err);
+        // Still live on the old source, so say it in the banner.
+        setAudioNotice(failure);
+      }
       return false;
     }
     // Sharing may have been stopped while the picker or a permission prompt was open.
@@ -380,16 +405,9 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     );
     releaseStream(previous);
     adoptStream(next);
-    if (video) {
-      const mode = resolveOptimize(video, settingsRef.current.optimize);
-      for (const { pc } of peersRef.current.values()) {
-        for (const sender of pc.getSenders()) {
-          if (sender.track === video) void applyDegradation(sender, mode);
-        }
-      }
-    }
+    tuneSenders();
     return true;
-  }, [adoptStream, releaseStream]);
+  }, [adoptStream, releaseStream, tuneSenders]);
 
   const updateSettings = useCallback((patch: Partial<StreamSettings>) => {
     const next = { ...settingsRef.current, ...patch };
@@ -402,17 +420,12 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     if (video) {
       void video.applyConstraints(videoConstraints(next)).catch(() => undefined);
       applyContentHint(video, next.optimize);
-      const mode = resolveOptimize(video, next.optimize);
-      for (const { pc } of peersRef.current.values()) {
-        for (const sender of pc.getSenders()) {
-          if (sender.track?.kind === "video") void applyDegradation(sender, mode);
-        }
-      }
+      tuneSenders();
     }
     const audio = stream.getAudioTracks()[0];
     if (audio) audio.enabled = next.audio;
     if (patch.audioDevice !== undefined) void applyAudioSource(stream, next.audioDevice);
-  }, [applyAudioSource]);
+  }, [applyAudioSource, tuneSenders]);
 
   const setName = useCallback((value: string) => {
     persistName(value);

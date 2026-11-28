@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { VolumeBooster } from "./boost";
 import { getName, getOrCreateViewerKey, getVolume, setName as persistName, setVolume as persistVolume } from "./identity";
-import { CandidateQueue, fetchIceServers, hasTurnServer } from "./rtc";
+import { CandidateQueue, fetchIceServers, hasTurnServer, withStereoAudio } from "./rtc";
 import { Signal, signalUrl, type Frame } from "./signal";
 import type { Viewer } from "./useHost";
 
@@ -146,10 +146,10 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       closePeer(false);
       setStatus("joining");
 
-      // Always ask again: TURN credentials expire, and an early viewer may have
-      // fetched ICE config while the room was still waiting.
+      // Ask per offer: an early viewer may have fetched ICE config while the room was
+      // still waiting. Saved TURN credentials are reused unless a connection just failed.
       const current = generation.current;
-      const ice = await fetchIceServers(roomId, true);
+      const ice = await fetchIceServers(roomId, automaticRetries.current > 0);
       if (generation.current !== current) return;
       iceRef.current = ice;
       const pc = new RTCPeerConnection({ iceServers: ice });
@@ -189,7 +189,10 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
         await pc.setRemoteDescription(sdp);
         await queue.flush();
         const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+        await pc
+          .setLocalDescription({ type: "answer", sdp: withStereoAudio(answer.sdp ?? "") })
+          // A browser that refuses the edited answer still gets mono sound.
+          .catch(() => pc.setLocalDescription(answer));
         signal.send({ type: "signal", data: { sdp: pc.localDescription } });
       } catch (err) {
         console.error("answer failed", err);

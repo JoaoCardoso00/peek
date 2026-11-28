@@ -26,6 +26,10 @@ const CF_TURN_TTL_SECONDS = 2 * 60 * 60;
 const TURN_USAGE_WINDOW_DAYS = 31;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ACCOUNT_ID = /^[a-f0-9]{32}$/i;
+/** A group joining at once shouldn't query analytics once per connection. */
+const USAGE_CACHE_MS = 60 * 1000;
+/** Per fetcher, so each test (and the Worker's global fetch) keeps its own reading. Failures aren't saved. */
+const usageCache = new WeakMap<Fetcher, { accountId: string; at: number; bytes: number }>();
 
 interface TurnAnalyticsResponse {
   data?: {
@@ -109,6 +113,17 @@ async function turnEgressBytes(env: IceEnv, now: number, fetcher: Fetcher): Prom
   }
 }
 
+async function recentEgressBytes(env: IceEnv, now: number, fetcher: Fetcher): Promise<number | null> {
+  const accountId = env.CF_ACCOUNT_ID ?? "";
+  const saved = usageCache.get(fetcher);
+  if (saved && saved.accountId === accountId && now - saved.at >= 0 && now - saved.at < USAGE_CACHE_MS) {
+    return saved.bytes;
+  }
+  const bytes = await turnEgressBytes(env, now, fetcher);
+  if (bytes !== null) usageCache.set(fetcher, { accountId, at: now, bytes });
+  return bytes;
+}
+
 async function cloudflareTurn(keyId: string, apiToken: string, fetcher: Fetcher): Promise<IceServer[]> {
   const response = await fetcher(
     `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`,
@@ -131,7 +146,7 @@ export async function iceServers(env: IceEnv, now = Date.now(), fetcher: Fetcher
     ? [{ urls: env.STUN_URL }]
     : [{ urls: "stun:stun.cloudflare.com:3478" }, { urls: "stun:stun.l.google.com:19302" }];
   if (env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) {
-    const used = await turnEgressBytes(env, now, fetcher);
+    const used = await recentEgressBytes(env, now, fetcher);
     const limit = configuredLimitBytes(env);
     if (used === null) {
       console.error(JSON.stringify({ message: "TURN disabled because usage could not be verified" }));
