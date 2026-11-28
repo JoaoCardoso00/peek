@@ -17,4 +17,6 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # worker-configuration.d.ts is not committed; the type check needs it.
+      - run: pnpm types
       - run: pnpm check
