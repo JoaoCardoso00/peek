@@ -18,6 +18,10 @@ const getRoomPage = createServerFn({ method: "GET" })
   });
 
 export const Route = createFileRoute("/s/$id")({
+  // Rejected before the server function runs: a notFound thrown by its validator goes unhandled.
+  beforeLoad: ({ params }) => {
+    if (!ROOM_ID.test(params.id)) throw notFound();
+  },
   loader: ({ params }) => getRoomPage({ data: params.id }),
   head: ({ loaderData }) => ({ meta: loaderData ? metaTags(loaderData) : [] }),
   component: RoomPage,
