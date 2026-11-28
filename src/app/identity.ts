@@ -126,3 +126,16 @@ export function getSettings(): StreamSettings {
 export function setSettings(settings: StreamSettings): void {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 }
+
+// ---- viewer volume ----
+
+const VOLUME_KEY = "peek.volume";
+
+export function getVolume(): number {
+  const value = Number(localStorage.getItem(VOLUME_KEY) ?? "1");
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+}
+
+export function setVolume(volume: number): void {
+  localStorage.setItem(VOLUME_KEY, String(volume));
+}

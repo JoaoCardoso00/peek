@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getName, getOrCreateViewerKey, setName as persistName } from "./identity";
+import { getName, getOrCreateViewerKey, getVolume, setName as persistName, setVolume as persistVolume } from "./identity";
 import { CandidateQueue, fetchIceServers, hasTurnServer } from "./rtc";
 import { Signal, signalUrl, type Frame } from "./signal";
 import type { Viewer } from "./useHost";
@@ -17,6 +17,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const [name, setNameState] = useState("");
   const [muted, setMuted] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
+  const [volume, setVolumeState] = useState(1);
   const [error, setError] = useState<string | null>(null);
 
   const signalRef = useRef<Signal | null>(null);
@@ -90,7 +91,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       video.play().then(
         () => setMuted(false),
         () => {
-          // Autoplay with sound was blocked. Play silently and offer a tap to unmute.
+          // Autoplay with sound was blocked. Play silently; the volume control unmutes.
           video.muted = true;
           setMuted(true);
           void video.play().catch(() => undefined);
@@ -222,6 +223,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
 
   useEffect(() => {
     setNameState(getName());
+    setVolumeState(getVolume());
     let cancelled = false;
     void fetchIceServers(roomId).then((ice) => {
       if (cancelled) return;
@@ -243,6 +245,19 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
     void video.play().then(() => setMuted(false)).catch(() => undefined);
   }, [videoRef]);
 
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = volume;
+  }, [videoRef, volume]);
+
+  const setVolume = useCallback(
+    (value: number) => {
+      persistVolume(value);
+      setVolumeState(value);
+      if (value > 0 && videoRef.current?.muted) unmute();
+    },
+    [unmute, videoRef]
+  );
+
   const mute = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -258,5 +273,5 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
 
   const retry = useCallback(() => rejoin(false), [rejoin]);
 
-  return { status, hostName, viewers, you, name, setName, muted, hasAudio, unmute, mute, error, retry };
+  return { status, hostName, viewers, you, name, setName, muted, hasAudio, volume, setVolume, unmute, mute, error, retry };
 }
