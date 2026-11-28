@@ -19,7 +19,7 @@ if (!applicationId || !botToken || guildIds.length === 0) {
   const commands = [
     {
       name: "share",
-      description: "Create a Peek room and start sharing your screen",
+      description: "Create a Keep room and start sharing your screen",
       type: 1
     }
   ];

@@ -45,7 +45,7 @@ describe("Discord interactions", () => {
     const outsiderResponse = await handleDiscordInteraction(outsider, bindings, () => undefined);
     expect(await outsiderResponse.json()).toMatchObject({
       type: 4,
-      data: { content: "This private Peek bot only works in its configured servers." }
+      data: { content: "This private Keep bot only works in its configured servers." }
     });
 
     const allowed = await signedRequest(
@@ -63,7 +63,7 @@ describe("Discord interactions", () => {
     const allowedResponse = await handleDiscordInteraction(allowed, bindings, () => undefined);
     expect(await allowedResponse.json()).toMatchObject({
       type: 4,
-      data: { content: "The Peek bot is missing its bot token or cannot see this channel." }
+      data: { content: "The Keep bot is missing its bot token or cannot see this channel." }
     });
   });
 

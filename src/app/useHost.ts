@@ -5,6 +5,7 @@ import {
   VIDEO_MAX_BITRATE,
   applyContentHint,
   applyDegradation,
+  captureAudioDevice,
   captureScreen,
   fetchIceServers,
   preferScreenCodecs,
@@ -28,6 +29,8 @@ export type HostStatus = "idle" | "starting" | "live";
 
 const THUMB_INTERVAL_MS = 12_000;
 const THUMB_MAX_BYTES = 120_000;
+const AUDIO_UNAVAILABLE = "The selected audio device isn't available, so viewers hear nothing. Check Settings.";
+const AUDIO_LOST = "The audio source stopped, so viewers hear nothing. Check Settings.";
 
 interface Peer {
   pc: RTCPeerConnection;
@@ -48,13 +51,17 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
   const [settings, setSettingsState] = useState<StreamSettings>(DEFAULT_SETTINGS);
   /** Whether the current capture came with an audio track (the user ticked "share audio" in the picker). */
   const [hasAudioTrack, setHasAudioTrack] = useState(false);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  /** Only the latest audio source change wins. */
+  const audioTicket = useRef(0);
 
   const streamRef = useRef<MediaStream | null>(null);
   const settingsRef = useRef<StreamSettings>(DEFAULT_SETTINGS);
   const signalRef = useRef<Signal | null>(null);
   const peersRef = useRef<Map<string, Peer>>(new Map());
   const thumbTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const iceRef = useRef<RTCIceServer[]>([]);
+  /** Offers still waiting on ICE config, so a viewer that leaves meanwhile gets none. */
+  const pendingRef = useRef<Map<string, symbol>>(new Map());
   const onTrackEnded = useRef<() => void>(() => undefined);
 
   useEffect(() => {
@@ -67,6 +74,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
   const link = typeof window === "undefined" ? "" : `${window.location.origin}/s/${roomId}${session ? `?v=${session}` : ""}`;
 
   const closePeer = useCallback((id: string) => {
+    pendingRef.current.delete(id);
     const peer = peersRef.current.get(id);
     if (!peer) return;
     peer.pc.onicecandidate = null;
@@ -77,12 +85,22 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
 
   const offerTo = useCallback(
     async (viewerId: string) => {
-      const stream = streamRef.current;
       const signal = signalRef.current;
-      if (!stream || !signal) return;
+      if (!signal) return;
       closePeer(viewerId);
 
-      const pc = new RTCPeerConnection({ iceServers: iceRef.current });
+      // Ask now, not when the picker opened: TURN credentials are only issued once
+      // the room is live, and they expire during long streams.
+      const ticket = Symbol();
+      pendingRef.current.set(viewerId, ticket);
+      const iceServers = await fetchIceServers(roomId, true);
+      if (pendingRef.current.get(viewerId) !== ticket) return;
+      pendingRef.current.delete(viewerId);
+      // Read the stream after the wait: it may have been stopped or swapped.
+      const stream = streamRef.current;
+      if (!stream || signalRef.current !== signal) return;
+
+      const pc = new RTCPeerConnection({ iceServers });
       const queue = new CandidateQueue(pc);
       peersRef.current.set(viewerId, { pc, queue });
 
@@ -122,7 +140,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         closePeer(viewerId);
       }
     },
-    [closePeer]
+    [closePeer, roomId]
   );
 
   const releaseStream = useCallback((stream: MediaStream | null) => {
@@ -137,6 +155,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       signalRef.current?.send({ type: "stop" });
       signalRef.current?.close();
       signalRef.current = null;
+      pendingRef.current.clear();
       for (const id of [...peersRef.current.keys()]) closePeer(id);
       releaseStream(streamRef.current);
       streamRef.current = null;
@@ -145,6 +164,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       if (videoRef.current) videoRef.current.srcObject = null;
       setViewers([]);
       setHasAudioTrack(false);
+      setAudioNotice(null);
       setStatus("idle");
       if (message) setError(message);
     },
@@ -163,11 +183,57 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     }).catch(() => undefined);
   }, [roomId, token, videoRef]);
 
+  /** Tells the host when an unplugged device (or closed app) takes the sound away. */
+  const watchAudio = useCallback((stream: MediaStream, track: MediaStreamTrack) => {
+    track.addEventListener("ended", () => {
+      if (streamRef.current !== stream || !stream.getAudioTracks().includes(track)) return;
+      stream.removeTrack(track);
+      setHasAudioTrack(false);
+      setAudioNotice(AUDIO_LOST);
+    });
+  }, []);
+
+  /** Swaps the sound while live. The audio sender always exists, so no renegotiation. */
+  const applyAudioSource = useCallback(
+    async (stream: MediaStream, deviceId: string) => {
+      const ticket = ++audioTicket.current;
+      const track = deviceId ? await captureAudioDevice(deviceId) : null;
+      if (ticket !== audioTicket.current || streamRef.current !== stream) {
+        track?.stop();
+        return;
+      }
+      for (const old of stream.getAudioTracks()) {
+        stream.removeTrack(old);
+        old.stop();
+      }
+      if (track) {
+        track.enabled = settingsRef.current.audio;
+        stream.addTrack(track);
+        watchAudio(stream, track);
+      }
+      setHasAudioTrack(!!track);
+      setAudioNotice(deviceId && !track ? AUDIO_UNAVAILABLE : null);
+      await Promise.all(
+        [...peersRef.current.values()].flatMap(({ pc }) =>
+          pc
+            .getTransceivers()
+            .filter((t) => t.receiver.track.kind === "audio")
+            .map((t) => t.sender.replaceTrack(track).catch(() => undefined))
+        )
+      );
+    },
+    [watchAudio]
+  );
+
   /** Points the preview and the "browser stop button" handler at a (new) capture. */
   const adoptStream = useCallback(
     (stream: MediaStream) => {
+      audioTicket.current += 1;
       streamRef.current = stream;
-      setHasAudioTrack(stream.getAudioTracks().length > 0);
+      const audio = stream.getAudioTracks()[0];
+      if (audio) watchAudio(stream, audio);
+      setHasAudioTrack(!!audio);
+      setAudioNotice(settingsRef.current.audioDevice && !audio ? AUDIO_UNAVAILABLE : null);
       const video = stream.getVideoTracks()[0];
       if (video) {
         // The browser's own "Stop sharing" bar ends the track; treat that as Stop.
@@ -183,7 +249,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       }
       setTimeout(() => void uploadThumb(), 1000);
     },
-    [stop, uploadThumb, videoRef]
+    [stop, uploadThumb, videoRef, watchAudio]
   );
 
   const handleFrame = useCallback(
@@ -252,18 +318,14 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     }
 
     setStatus("starting");
-    const [stream, ice] = await Promise.all([
-      captureScreen(settingsRef.current).catch((err: unknown) => {
-        if (!pickerCancelled(err)) console.error(err);
-        return null;
-      }),
-      fetchIceServers(roomId)
-    ]);
+    const stream = await captureScreen(settingsRef.current).catch((err: unknown) => {
+      if (!pickerCancelled(err)) console.error(err);
+      return null;
+    });
     if (!stream) {
       setStatus("idle");
       return { started: false, copied: false };
     }
-    iceRef.current = ice;
     adoptStream(stream);
 
     const signal = new Signal({
@@ -290,6 +352,11 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       next = await captureScreen(settingsRef.current);
     } catch (err) {
       if (!pickerCancelled(err)) console.error(err);
+      return false;
+    }
+    // Sharing may have been stopped while the picker or a permission prompt was open.
+    if (streamRef.current !== previous) {
+      next.getTracks().forEach((track) => track.stop());
       return false;
     }
     const video = next.getVideoTracks()[0] ?? null;
@@ -336,7 +403,8 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     }
     const audio = stream.getAudioTracks()[0];
     if (audio) audio.enabled = next.audio;
-  }, []);
+    if (patch.audioDevice !== undefined) void applyAudioSource(stream, next.audioDevice);
+  }, [applyAudioSource]);
 
   const setName = useCallback((value: string) => {
     persistName(value);
@@ -356,6 +424,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     settings,
     updateSettings,
     hasAudioTrack,
+    audioNotice,
     start,
     stop,
     switchSource,

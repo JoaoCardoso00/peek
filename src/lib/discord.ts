@@ -50,13 +50,13 @@ export async function handleDiscordInteraction(
   }
 
   if (interaction.type === 1) return json({ type: 1 });
-  if (interaction.type !== 2) return ephemeral("Peek does not handle this interaction type.");
+  if (interaction.type !== 2) return ephemeral("Keep does not handle this interaction type.");
 
   switch (interaction.data?.name) {
     case "share":
       return createShare(interaction, request, bindings, background);
     default:
-      return ephemeral("Unknown Peek command.");
+      return ephemeral("Unknown Keep command.");
   }
 }
 
@@ -68,13 +68,13 @@ async function createShare(
 ): Promise<Response> {
   const guildIds = configuredGuildIds(bindings);
   if (guildIds.size === 0) {
-    return ephemeral("The Peek bot is missing its Discord guild allowlist.");
+    return ephemeral("The Keep bot is missing its Discord guild allowlist.");
   }
   if (!interaction.guild_id || !guildIds.has(interaction.guild_id)) {
-    return ephemeral("This private Peek bot only works in its configured servers.");
+    return ephemeral("This private Keep bot only works in its configured servers.");
   }
   if (!bindings.DISCORD_BOT_TOKEN || !interaction.channel_id) {
-    return ephemeral("The Peek bot is missing its bot token or cannot see this channel.");
+    return ephemeral("The Keep bot is missing its bot token or cannot see this channel.");
   }
 
   const roomId = randomString(10, "abcdefghijklmnopqrstuvwxyz0123456789");
@@ -85,7 +85,7 @@ async function createShare(
   const name = interactionName(interaction);
   const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
   const created = await room.createFromDiscord(token, name);
-  if (!created) return ephemeral("Peek could not create the room. Run `/share` again.");
+  if (!created) return ephemeral("Keep could not create the room. Run `/share` again.");
 
   background(publishRoom(interaction, bindings, roomId, roomUrl));
 
@@ -129,7 +129,7 @@ async function publishRoom(
     console.error("Could not publish Discord room", error);
     await editPrivateReply(
       interaction,
-      "Peek created the room, but the bot could not post in this channel. Check View Channel, Send Messages, and Embed Links permissions."
+      "Keep created the room, but the bot could not post in this channel. Check View Channel, Send Messages, and Embed Links permissions."
     );
   }
 }
@@ -168,7 +168,7 @@ export function discordRoomMessage(snapshot: RoomSnapshot, roomUrl: string) {
         url: roomUrl,
         color: snapshot.live ? 0xda373c : snapshot.started ? 0x4e5058 : 0x5865f2,
         image: { url: image },
-        footer: { text: "peek" }
+        footer: { text: "keep" }
       }
     ],
     components: [actionRow(linkButton(snapshot.live ? "Watch stream" : "Open stream", roomUrl))],

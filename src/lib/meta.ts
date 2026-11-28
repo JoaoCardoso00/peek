@@ -49,7 +49,7 @@ export function roomMeta(room: RoomSnapshot | null, origin: string, id: string):
 
 export function landingMeta(origin: string): PageMeta {
   return {
-    title: "peek. Share your screen with one link",
+    title: "keep. Share your screen with one link",
     description: "Two clicks to share. Anyone with the link can watch.",
     image: `${origin}/banner.png`,
     imageWidth: BANNER.width,
@@ -66,7 +66,7 @@ export function metaTags(meta: PageMeta): Array<Record<string, string>> {
     { name: "description", content: meta.description },
     { name: "theme-color", content: meta.themeColor },
     { property: "og:type", content: "website" },
-    { property: "og:site_name", content: "peek" },
+    { property: "og:site_name", content: "keep" },
     { property: "og:title", content: meta.title },
     { property: "og:description", content: meta.description },
     { property: "og:url", content: meta.url },

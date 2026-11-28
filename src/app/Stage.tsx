@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createHome, tokenFor, type StreamSettings } from "./identity";
-import { getDisplayMediaSupported } from "./rtc";
+import { getDisplayMediaSupported, listAudioInputs, requestAudioAccess, type AudioInput } from "./rtc";
 import { useHost, type Viewer } from "./useHost";
 import { useViewer } from "./useViewer";
 
@@ -77,6 +77,7 @@ function HostStage({ roomId, token }: { roomId: string; token: string }) {
               Share your screen
             </button>
             {host.error && <p className="hint hint-error">{host.error}</p>}
+            {supported && <AudioSourcePicker settings={host.settings} onChange={host.updateSettings} />}
             {!supported && (
               <p className="hint">
                 This browser can't share a screen. Open this page in Chrome, Edge, Firefox, or Safari on a computer.
@@ -93,6 +94,12 @@ function HostStage({ roomId, token }: { roomId: string; token: string }) {
             <span className="spinner" aria-hidden="true" />
             <span>Pick what to share</span>
           </div>
+        )}
+
+        {host.status === "live" && host.audioNotice && (
+          <p className="audio-alert" role="alert">
+            {host.audioNotice}
+          </p>
         )}
 
         {host.status === "live" && (
@@ -220,6 +227,13 @@ function StreamSettingsPopover({ settings, hasAudioTrack, onChange, onChangeSour
             ]}
             onChange={(audio) => onChange({ audio })}
           />
+        ) : settings.audioDevice ? (
+          <p className="setting-note">
+            The selected device isn't sending audio.{" "}
+            <button className="link-btn" type="button" onClick={() => onChange({ audioDevice: settings.audioDevice })}>
+              Try again
+            </button>
+          </p>
         ) : (
           <p className="setting-note">
             This capture has no audio. Use{" "}
@@ -230,7 +244,71 @@ function StreamSettingsPopover({ settings, hasAudioTrack, onChange, onChangeSour
           </p>
         )}
       </div>
+      <AudioSourcePicker settings={settings} onChange={onChange} />
       <p className="setting-note">Changes apply right away. Resolution and frame rate are upper bounds; the browser picks what the source allows.</p>
+    </div>
+  );
+}
+
+interface AudioSourcePickerProps {
+  settings: StreamSettings;
+  onChange: (patch: Partial<StreamSettings>) => void;
+}
+
+/** Lets the host send a virtual audio cable instead of the capture's own sound (the only option in Firefox). */
+function AudioSourcePicker({ settings, onChange }: AudioSourcePickerProps) {
+  const [devices, setDevices] = useState<AudioInput[]>([]);
+  const [denied, setDenied] = useState(false);
+
+  useEffect(() => {
+    const refresh = () => void listAudioInputs().then(setDevices);
+    refresh();
+    navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
+    return () => navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
+  }, []);
+
+  const showDevices = async () => {
+    const granted = await requestAudioAccess();
+    setDenied(!granted);
+    setDevices(await listAudioInputs());
+  };
+
+  const selected = settings.audioDevice;
+  const missing = selected !== "" && !devices.some((d) => d.id === selected);
+
+  return (
+    <div className="setting">
+      <label className="setting-label" htmlFor="audio-source">
+        Audio source
+      </label>
+      <select
+        id="audio-source"
+        className="select"
+        value={selected}
+        onChange={(e) => {
+          const id = e.currentTarget.value;
+          onChange({ audioDevice: id, audioDeviceLabel: devices.find((d) => d.id === id)?.label ?? "" });
+        }}
+      >
+        <option value="">Screen capture</option>
+        {missing && <option value={selected}>{settings.audioDeviceLabel || "Saved device"}</option>}
+        {devices.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.label}
+          </option>
+        ))}
+      </select>
+      {devices.length === 0 && (
+        <button className="link-btn" type="button" onClick={showDevices}>
+          Show audio devices
+        </button>
+      )}
+      {denied && <p className="setting-note">Audio access was blocked. Allow the microphone permission for this site.</p>}
+      {selected !== "" && (
+        <p className="setting-note">
+          Viewers hear only this device. Pick a virtual cable such as "CABLE Output", not your microphone.
+        </p>
+      )}
     </div>
   );
 }

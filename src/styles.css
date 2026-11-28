@@ -553,7 +553,51 @@ button {
   right: 16px;
   bottom: 64px;
   width: 280px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
   transform-origin: bottom right;
+}
+
+/* Audio source picker (start panel and stream settings) */
+
+.panel .setting {
+  width: 100%;
+  max-width: 320px;
+  margin-bottom: 0;
+  align-items: stretch;
+}
+
+.select {
+  width: 100%;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.select:focus {
+  border-color: var(--blurple);
+}
+
+.audio-alert {
+  position: absolute;
+  z-index: 3;
+  top: 16px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  margin: 0;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--red);
+  color: #fff;
+  font-weight: 600;
+  text-align: center;
+  transform: translateX(-50%);
 }
 
 .popover-hud-left {

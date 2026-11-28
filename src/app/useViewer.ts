@@ -26,8 +26,11 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const disconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const joinTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const automaticRetries = useRef(0);
+  /** Bumped on every closePeer so an offer still waiting on ICE config knows it was superseded. */
+  const generation = useRef(0);
 
   const closePeer = useCallback((clearCandidates = true) => {
+    generation.current += 1;
     const pc = pcRef.current;
     if (pc) {
       pc.ontrack = null;
@@ -54,8 +57,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       const hasTurn = hasTurnServer(iceRef.current);
       setError(
         hasTurn
-          ? "Peek could not establish a media connection. Check the network and try again."
-          : "No direct connection could be established, and TURN is unavailable for this Peek deployment."
+          ? "Keep could not establish a media connection. Check the network and try again."
+          : "No direct connection could be established, and TURN is unavailable for this Keep deployment."
       );
       setStatus("error");
       return;
@@ -106,9 +109,11 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       closePeer(false);
       setStatus("joining");
 
-      // An early viewer may have fetched ICE config while the room was still
-      // waiting. Refresh once the host is live so TURN can be issued safely.
-      const ice = hasTurnServer(iceRef.current) ? iceRef.current : await fetchIceServers(roomId, true);
+      // Always ask again: TURN credentials expire, and an early viewer may have
+      // fetched ICE config while the room was still waiting.
+      const current = generation.current;
+      const ice = await fetchIceServers(roomId, true);
+      if (generation.current !== current) return;
       iceRef.current = ice;
       const pc = new RTCPeerConnection({ iceServers: ice });
       const queue = queueRef.current;

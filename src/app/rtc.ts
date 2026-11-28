@@ -14,7 +14,8 @@ export async function fetchIceServers(roomId: string, force = false): Promise<RT
   try {
     const url = new URL("/api/ice", window.location.href);
     url.searchParams.set("room", roomId);
-    const response = await fetch(url, { cache: "no-store" });
+    // Offers wait on this request, so a hung one must not stall the connection.
+    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error(`ICE endpoint returned ${response.status}`);
     const body = (await response.json()) as { iceServers?: RTCIceServer[] };
     iceCache = body.iceServers?.length ? body.iceServers : DEFAULT_ICE_SERVERS;
@@ -142,8 +143,8 @@ export async function applyDegradation(sender: RTCRtpSender, mode: "motion" | "d
 export async function captureScreen(settings: StreamSettings): Promise<MediaStream> {
   const constraints: DisplayMediaStreamOptions & Record<string, unknown> = {
     video: videoConstraints(settings),
-    // Always ask for audio; the picker lets the user opt in. The settings toggle mutes the track.
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    // Ask for audio unless a device supplies it; the picker lets the user opt in. The settings toggle mutes the track.
+    audio: settings.audioDevice ? false : { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     // Chromium extras. Ignored elsewhere.
     selfBrowserSurface: "exclude",
     surfaceSwitching: "include",
@@ -156,9 +157,67 @@ export async function captureScreen(settings: StreamSettings): Promise<MediaStre
   const stream = await navigator.mediaDevices.getDisplayMedia(constraints);
   const video = stream.getVideoTracks()[0];
   if (video) applyContentHint(video, settings.optimize);
+  if (settings.audioDevice) {
+    // Never fall back to the capture's sound: it may include the call the viewers are on.
+    for (const track of stream.getAudioTracks()) {
+      stream.removeTrack(track);
+      track.stop();
+    }
+    const device = await captureAudioDevice(settings.audioDevice);
+    if (device) stream.addTrack(device);
+  }
   const audio = stream.getAudioTracks()[0];
   if (audio) audio.enabled = settings.audio;
   return stream;
+}
+
+/** Opens one input device without the voice processing browsers apply to microphones. Null if unavailable. */
+export async function captureAudioDevice(deviceId: string): Promise<MediaStreamTrack | null> {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: { exact: deviceId },
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: { ideal: 2 }
+      }
+    });
+    return stream.getAudioTracks()[0] ?? null;
+  } catch (err) {
+    console.error("audio device failed", err);
+    return null;
+  }
+}
+
+export interface AudioInput {
+  id: string;
+  label: string;
+}
+
+/** Inputs the browser is willing to name. Empty until the user has granted audio access. */
+export async function listAudioInputs(): Promise<AudioInput[]> {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === "audioinput" && d.label)
+      // Chromium's aliases follow whatever the system default is, usually the microphone.
+      .filter((d) => d.deviceId && d.deviceId !== "default" && d.deviceId !== "communications")
+      .map((d) => ({ id: d.deviceId, label: d.label }));
+  } catch {
+    return [];
+  }
+}
+
+/** Triggers the permission prompt, then releases the input right away. */
+export async function requestAudioAccess(): Promise<boolean> {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((track) => track.stop());
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Grabs the current frame as a small JPEG for the link preview. Returns null until video has data. */

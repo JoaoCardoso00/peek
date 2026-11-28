@@ -97,11 +97,22 @@ export interface StreamSettings {
   fps: 30 | 60;
   optimize: Optimize;
   audio: boolean;
+  /** Input device that replaces the capture's sound (a virtual audio cable). Empty: use the capture's sound. */
+  audioDevice: string;
+  /** Shown before the browser lets us read device names again. */
+  audioDeviceLabel: string;
 }
 
 const SETTINGS_KEY = "peek.settings";
 
-export const DEFAULT_SETTINGS: StreamSettings = { resolution: "1080", fps: 60, optimize: "auto", audio: true };
+export const DEFAULT_SETTINGS: StreamSettings = {
+  resolution: "1080",
+  fps: 60,
+  optimize: "auto",
+  audio: true,
+  audioDevice: "",
+  audioDeviceLabel: ""
+};
 
 export function getSettings(): StreamSettings {
   try {
