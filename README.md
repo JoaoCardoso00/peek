@@ -66,6 +66,25 @@ https://YOUR_PEEK_DOMAIN/api/discord/interactions
 
 Discord sends a signed ping to verify the endpoint. Run `/share` in an allowed server after it accepts the URL.
 
+### Windows app
+
+The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the chat of the voice channel the streamer is connected to. The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
+
+1. In the Developer Portal, open OAuth2, add the redirect `http://127.0.0.1:53682/callback`, and copy the client secret.
+2. Give the bot View Channel, Send Messages, and Embed Links in the voice channels people stream from.
+3. Add the two values the app needs, then deploy:
+
+```sh
+pnpm exec wrangler secret put DISCORD_APPLICATION_ID
+pnpm exec wrangler secret put DISCORD_CLIENT_SECRET
+pnpm deploy
+pnpm discord:register
+```
+
+`discord:register` is needed whenever commands change, such as adding `/app`.
+
+For local work, set `DISCORD_APPLICATION_ID` and `DISCORD_CLIENT_SECRET` in `.dev.vars`.
+
 ### Add TURN fallback
 
 Direct WebRTC should handle most connections. TURN covers mobile carriers, university networks, and restrictive routers that cannot connect directly.

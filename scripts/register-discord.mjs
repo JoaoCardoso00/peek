@@ -21,6 +21,11 @@ if (!applicationId || !botToken || guildIds.length === 0) {
       name: "share",
       description: "Create a Keep room and start sharing your screen",
       type: 1
+    },
+    {
+      name: "app",
+      description: "Get the Keep app for Windows",
+      type: 1
     }
   ];
   const base = `https://discord.com/api/v10/applications/${applicationId}`;
@@ -35,10 +40,10 @@ if (!applicationId || !botToken || guildIds.length === 0) {
       body: JSON.stringify(commands)
     });
     if (!response.ok) {
-      console.error(`Could not register /share in guild ${guildId}: ${response.status} ${await response.text()}`);
+      console.error(`Could not register the commands in guild ${guildId}: ${response.status} ${await response.text()}`);
       process.exitCode = 1;
     } else {
-      console.log(`Registered /share in guild ${guildId}.`);
+      console.log(`Registered /share and /app in guild ${guildId}.`);
     }
   }
 

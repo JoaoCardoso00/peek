@@ -1,0 +1,158 @@
+import { env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { APP_REDIRECT_URI, handleAppRequest, type AppBindings } from "../src/lib/app";
+
+const APP_ID = "111";
+const CHANNEL = "555";
+
+const bindings: AppBindings = {
+  ROOMS: (env as unknown as AppBindings).ROOMS,
+  DISCORD_APPLICATION_ID: APP_ID,
+  DISCORD_CLIENT_SECRET: "secret",
+  DISCORD_BOT_TOKEN: "bot",
+  DISCORD_GUILD_IDS: "888, 999"
+};
+
+interface Call {
+  url: string;
+  init: RequestInit | undefined;
+}
+
+/** A stand-in for Discord: each route answers with a status and a body. */
+function discord(routes: Record<string, [number, unknown]>) {
+  const calls: Call[] = [];
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    const path = url.replace("https://discord.com/api/v10", "");
+    const [status, body] = routes[`${init?.method ?? "GET"} ${path}`] ?? [404, {}];
+    return Response.json(body, { status });
+  }) as typeof fetch;
+  return { calls, fetcher };
+}
+
+const me: [number, unknown] = [200, { application: { id: APP_ID }, user: { id: "42", username: "ana", global_name: "Ana" } }];
+
+const goodRoutes: Record<string, [number, unknown]> = {
+  "GET /oauth2/@me": me,
+  // Not in a call in the first server (the default 404), in one in the second.
+  "GET /guilds/999/voice-states/42": [200, { channel_id: CHANNEL }],
+  "GET /guilds/999/members/42": [200, { nick: "Aninha", avatar: null }],
+  [`POST /channels/${CHANNEL}/messages`]: [200, { id: "7" }]
+};
+
+function post(path: string, body?: unknown, token?: string) {
+  return new Request(`https://keep.example${path}`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+}
+
+describe("app login", () => {
+  it("publishes only the public login settings", async () => {
+    const response = await handleAppRequest(new Request("https://keep.example/api/app/oauth"), bindings);
+    expect(await response.json()).toEqual({ clientId: APP_ID, redirectUri: APP_REDIRECT_URI });
+  });
+
+  it("trades a code for tokens and the person's name and photo", async () => {
+    const { calls, fetcher } = discord({
+      "POST /oauth2/token": [200, { access_token: "access", refresh_token: "refresh", expires_in: 600 }],
+      "GET /oauth2/@me": me
+    });
+    const response = await handleAppRequest(
+      post("/api/app/oauth", { code: "abc", codeVerifier: "v".repeat(43) }),
+      bindings,
+      fetcher
+    );
+    expect(await response.json()).toMatchObject({
+      accessToken: "access",
+      refreshToken: "refresh",
+      expiresIn: 600,
+      user: { id: "42", name: "Ana", avatarUrl: expect.stringContaining("cdn.discordapp.com") }
+    });
+    const form = new URLSearchParams(String(calls[0]!.init!.body));
+    expect(form.get("redirect_uri")).toBe(APP_REDIRECT_URI);
+    expect(form.get("code_verifier")).toBe("v".repeat(43));
+  });
+
+  it("refreshes a session", async () => {
+    const { calls, fetcher } = discord({
+      "POST /oauth2/token": [200, { access_token: "next", refresh_token: "again", expires_in: 600 }],
+      "GET /oauth2/@me": me
+    });
+    const response = await handleAppRequest(post("/api/app/oauth", { refreshToken: "refresh" }), bindings, fetcher);
+    expect(response.status).toBe(200);
+    expect(new URLSearchParams(String(calls[0]!.init!.body)).get("grant_type")).toBe("refresh_token");
+  });
+
+  it("rejects an incomplete request and a refused code", async () => {
+    const { fetcher } = discord({ "POST /oauth2/token": [400, { error: "invalid_grant" }] });
+    expect((await handleAppRequest(post("/api/app/oauth", { code: "abc" }), bindings, fetcher)).status).toBe(400);
+    const refused = await handleAppRequest(
+      post("/api/app/oauth", { code: "abc", codeVerifier: "v".repeat(43) }),
+      bindings,
+      fetcher
+    );
+    expect(refused.status).toBe(401);
+  });
+});
+
+describe("app rooms", () => {
+  it("creates a room and posts its card where the person is talking", async () => {
+    const { calls, fetcher } = discord(goodRoutes);
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, fetcher);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { roomId: string; token: string; roomUrl: string; hostName: string };
+    expect(body.hostName).toBe("Aninha");
+    expect(body.roomUrl).toBe(`https://keep.example/s/${body.roomId}`);
+    expect(body.token).toHaveLength(32);
+
+    const sent = calls.find((call) => call.init?.method === "POST")!;
+    expect(sent.url).toContain(`/channels/${CHANNEL}/messages`);
+    expect(JSON.parse(String(sent.init!.body)).embeds[0].author.name).toBe("Aninha");
+
+    const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(body.roomId));
+    expect(await room.snapshot()).toMatchObject({ hostName: "Aninha", live: false });
+  });
+
+  it("needs a token issued to this application", async () => {
+    const missing = await handleAppRequest(post("/api/app/rooms"), bindings, discord({}).fetcher);
+    expect(missing.status).toBe(401);
+
+    const foreign = discord({
+      ...goodRoutes,
+      "GET /oauth2/@me": [200, { application: { id: "another-app" }, user: { id: "42" } }]
+    });
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, foreign.fetcher);
+    expect(response.status).toBe(401);
+    expect(foreign.calls).toHaveLength(1);
+  });
+
+  it("asks for a call when the person is not in one", async () => {
+    const silent = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [404, { code: 10065 }] });
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, silent.fetcher);
+    expect(response.status).toBe(409);
+    expect(silent.calls.some((call) => call.init?.method === "POST")).toBe(false);
+  });
+
+  it("refuses people outside the allowed servers", async () => {
+    const outsider = discord({ "GET /oauth2/@me": me });
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, outsider.fetcher);
+    expect(response.status).toBe(403);
+    expect(outsider.calls.some((call) => call.init?.method === "POST")).toBe(false);
+    expect(outsider.calls.every((call) => !/guilds\/(?!888|999)/.test(call.url))).toBe(true);
+  });
+
+  it("does not guess when Discord fails", async () => {
+    const broken = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [500, {}] });
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, broken.fetcher);
+    expect(response.status).toBe(502);
+    expect(broken.calls.some((call) => call.init?.method === "POST")).toBe(false);
+  });
+  it("reports when the bot cannot post", async () => {
+    const muted = discord({ ...goodRoutes, [`POST /channels/${CHANNEL}/messages`]: [403, {}] });
+    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, muted.fetcher);
+    expect(response.status).toBe(502);
+  });
+});

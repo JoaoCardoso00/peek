@@ -67,6 +67,30 @@ describe("Discord interactions", () => {
     });
   });
 
+  it("gives the app download link with /app, only in allowed servers", async () => {
+    const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const bindings = {
+      DISCORD_PUBLIC_KEY: hex(new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey))),
+      DISCORD_GUILD_IDS: "friends",
+      ROOMS: {} as DurableObjectNamespace<RoomDO>
+    };
+    const ask = async (guild_id: string, extra: Partial<Record<"APP_DOWNLOAD_URL", string>> = {}) => {
+      const request = await signedRequest(
+        { type: 2, id: "1", application_id: "2", token: "x", guild_id, channel_id: "3", data: { name: "app" } },
+        keys.privateKey
+      );
+      const response = await handleDiscordInteraction(request, { ...bindings, ...extra }, () => undefined);
+      return (await response.json()) as { data: { flags: number; components?: Array<{ components: Array<{ url: string }> }> } };
+    };
+
+    const answer = await ask("friends");
+    expect(answer.data.flags).toBe(64);
+    expect(answer.data.components![0]!.components[0]!.url).toBe("https://github.com/lendasumida/keep-app/releases/latest");
+    const custom = await ask("friends", { APP_DOWNLOAD_URL: "https://example.com/keep.exe" });
+    expect(custom.data.components![0]!.components[0]!.url).toBe("https://example.com/keep.exe");
+    expect((await ask("somewhere-else")).data.components).toBeUndefined();
+  });
+
   it("builds live, waiting, and ended room cards", () => {
     const base = { hostName: "Ana", session: "s1", viewers: 0, hasThumb: false };
     const waiting = discordRoomMessage({ ...base, live: false, started: false }, "https://peek.example/s/abc123");

@@ -1,10 +1,12 @@
 import type { RoomSnapshot } from "./meta";
 import { safeName } from "./names";
 
-const DISCORD_API = "https://discord.com/api/v10";
+export const DISCORD_API = "https://discord.com/api/v10";
 const EPHEMERAL = 1 << 6;
+/** The latest installer of the Windows app. APP_DOWNLOAD_URL overrides it. */
+export const APP_DOWNLOAD_URL = "https://github.com/lendasumida/keep-app/releases/latest";
 
-interface DiscordUser {
+export interface DiscordUser {
   id?: string;
   username?: string;
   global_name?: string | null;
@@ -30,7 +32,7 @@ export interface DiscordMessageRef {
   roomUrl: string;
 }
 
-interface DiscordBindings extends PeekOptionalVars {
+export interface DiscordBindings extends PeekOptionalVars {
   ROOMS: DurableObjectNamespace<import("../do/room").RoomDO>;
 }
 
@@ -58,9 +60,27 @@ export async function handleDiscordInteraction(
   switch (interaction.data?.name) {
     case "share":
       return createShare(interaction, request, bindings, background);
+    case "app":
+      return appLink(interaction, bindings);
     default:
       return ephemeral("Unknown Keep command.");
   }
+}
+
+function appLink(interaction: DiscordInteraction, bindings: DiscordBindings): Response {
+  if (!interaction.guild_id || !configuredGuildIds(bindings).has(interaction.guild_id)) {
+    return ephemeral("This private Keep bot only works in its configured servers.");
+  }
+  return json({
+    type: 4,
+    data: {
+      flags: EPHEMERAL,
+      content:
+        "Keep for Windows lets you choose which apps are heard. Download the installer, join a voice channel and start streaming.",
+      components: [actionRow(linkButton("Download Keep", bindings.APP_DOWNLOAD_URL || APP_DOWNLOAD_URL))],
+      allowed_mentions: { parse: [] }
+    }
+  });
 }
 
 async function createShare(
@@ -80,15 +100,10 @@ async function createShare(
     return ephemeral("The Keep bot is missing its bot token or cannot see this channel.");
   }
 
-  const roomId = randomString(10, "abcdefghijklmnopqrstuvwxyz0123456789");
-  const token = randomString(32, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
-  const origin = publicOrigin(request, bindings.PUBLIC_URL);
-  const roomUrl = `${origin}/s/${roomId}`;
-  const claimUrl = `${origin}/claim/${roomId}#${token}`;
-  const name = interactionName(interaction);
-  const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
-  const created = await room.createFromDiscord(token, name, discordAvatarUrl(interaction));
+  const created = await createRoom(request, bindings, interactionName(interaction), discordAvatarUrl(interaction));
   if (!created) return ephemeral("Keep could not create the room. Run `/share` again.");
+  const { roomId, token, roomUrl } = created;
+  const claimUrl = `${publicOrigin(request, bindings.PUBLIC_URL)}/claim/${roomId}#${token}`;
 
   background(publishRoom(interaction, bindings, roomId, roomUrl));
 
@@ -103,7 +118,41 @@ async function createShare(
   });
 }
 
-function configuredGuildIds(bindings: Pick<PeekOptionalVars, "DISCORD_GUILD_ID" | "DISCORD_GUILD_IDS">): Set<string> {
+/** A new room owned by whoever holds the returned token. Null on the unlikely id collision. */
+export async function createRoom(
+  request: Request,
+  bindings: DiscordBindings,
+  name: string,
+  avatarUrl?: string
+): Promise<{ roomId: string; token: string; roomUrl: string } | null> {
+  const roomId = randomString(10, "abcdefghijklmnopqrstuvwxyz0123456789");
+  const token = randomString(32, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+  const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+  if (!(await room.createFromDiscord(token, name, avatarUrl))) return null;
+  return { roomId, token, roomUrl: `${publicOrigin(request, bindings.PUBLIC_URL)}/s/${roomId}` };
+}
+
+/** Posts the room's card and links it, so the room keeps it up to date. */
+export async function postRoomCard(
+  bindings: DiscordBindings,
+  channelId: string,
+  roomId: string,
+  roomUrl: string,
+  fetcher: typeof fetch = fetch
+): Promise<void> {
+  const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+  const snapshot = await room.snapshot();
+  const response = await fetcher(`${DISCORD_API}/channels/${channelId}/messages`, {
+    method: "POST",
+    headers: discordHeaders(bindings.DISCORD_BOT_TOKEN!),
+    body: JSON.stringify(discordRoomMessage(snapshot, roomUrl))
+  });
+  if (!response.ok) throw new Error(`Discord message failed with ${response.status}`);
+  const message = (await response.json()) as { id: string };
+  await room.linkDiscordMessage({ channelId, messageId: message.id, roomUrl });
+}
+
+export function configuredGuildIds(bindings: Pick<PeekOptionalVars, "DISCORD_GUILD_ID" | "DISCORD_GUILD_IDS">): Set<string> {
   return new Set(
     [bindings.DISCORD_GUILD_ID, ...(bindings.DISCORD_GUILD_IDS ?? "").split(/[\s,]+/)]
       .map((guildId) => guildId?.trim())
@@ -117,17 +166,8 @@ async function publishRoom(
   roomId: string,
   roomUrl: string
 ): Promise<void> {
-  const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
   try {
-    const snapshot = await room.snapshot();
-    const response = await fetch(`${DISCORD_API}/channels/${interaction.channel_id}/messages`, {
-      method: "POST",
-      headers: discordHeaders(bindings.DISCORD_BOT_TOKEN!),
-      body: JSON.stringify(discordRoomMessage(snapshot, roomUrl))
-    });
-    if (!response.ok) throw new Error(`Discord message failed with ${response.status}`);
-    const message = (await response.json()) as { id: string };
-    await room.linkDiscordMessage({ channelId: interaction.channel_id!, messageId: message.id, roomUrl });
+    await postRoomCard(bindings, interaction.channel_id!, roomId, roomUrl);
   } catch (error) {
     console.error("Could not publish Discord room", error);
     await editPrivateReply(
@@ -232,7 +272,7 @@ function publicOrigin(request: Request, configured?: string): string {
   return configured?.replace(/\/$/, "") ?? new URL(request.url).origin;
 }
 
-function discordHeaders(botToken: string): Record<string, string> {
+export function discordHeaders(botToken: string): Record<string, string> {
   return { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" };
 }
 

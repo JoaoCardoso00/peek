@@ -1,5 +1,6 @@
 import handler, { createServerEntry } from "@tanstack/react-start/server-entry";
 import { env, waitUntil } from "cloudflare:workers";
+import { handleAppRequest } from "./lib/app";
 import { handleDiscordInteraction } from "./lib/discord";
 import { ROOM_ID } from "./lib/names";
 
@@ -16,6 +17,7 @@ export default createServerEntry({
     if (url.pathname === "/api/discord/interactions" && request.method === "POST") {
       return handleDiscordInteraction(request, env, waitUntil);
     }
+    if (url.pathname.startsWith("/api/app/")) return handleAppRequest(request, env);
     return handler.fetch(request);
   }
 });
