@@ -197,6 +197,21 @@ a.btn {
   transition: opacity 200ms ease;
 }
 
+/* Zoom for the person watching: the gestures over the video belong to the picture. */
+#video.zoomable {
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.stage:not(.hud-hidden) #video.is-zoomed {
+  cursor: grab;
+}
+
+.stage:not(.hud-hidden) #video.is-zoomed.is-dragging {
+  cursor: grabbing;
+}
+
 .panel {
   position: relative;
   z-index: 1;
@@ -418,7 +433,16 @@ a.btn {
 
 .stage.hud-hidden .hud {
   opacity: 0;
+}
+
+/* Only the controls catch the pointer: the faded area around them still moves the picture. */
+.hud,
+.stage.hud-hidden .hud * {
   pointer-events: none;
+}
+
+.hud > * {
+  pointer-events: auto;
 }
 
 .stage.hud-hidden {

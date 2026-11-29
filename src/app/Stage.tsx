@@ -4,6 +4,7 @@ import type { Route } from "./route";
 import { getDisplayMediaSupported, listAudioInputs, requestAudioAccess, type AudioInput } from "./rtc";
 import { useHost, type Viewer } from "./useHost";
 import { useViewer } from "./useViewer";
+import { useZoom } from "./zoom";
 
 type Role = { kind: "loading" } | { kind: "host"; token: string } | { kind: "viewer" };
 
@@ -425,6 +426,11 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
   const [watchersOpen, setWatchersOpen] = useState(false);
   const [routeOpen, setRouteOpen] = useState(false);
   const hudHidden = useAutoHideHud(stageRef, viewer.status === "live", watchersOpen || routeOpen);
+  const zoom = useZoom(stageRef, videoRef, viewer.status === "live");
+  const videoClass =
+    viewer.status === "live"
+      ? `zoomable${zoom.zoomed ? " is-zoomed" : ""}${zoom.dragging ? " is-dragging" : ""}`
+      : undefined;
 
   const copy = async () => {
     const ok = await copyText(`${window.location.origin}/s/${roomId}`);
@@ -453,7 +459,18 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
   return (
     <>
       <main ref={stageRef} className={`stage${hudHidden ? " hud-hidden" : ""}`} data-state={state}>
-        <video ref={videoRef} id="video" autoPlay playsInline />
+        <video
+          ref={videoRef}
+          id="video"
+          autoPlay
+          playsInline
+          className={videoClass}
+          style={
+            zoom.zoomed
+              ? { transform: `translate(${zoom.view.x}px, ${zoom.view.y}px) scale(${zoom.view.scale})` }
+              : undefined
+          }
+        />
 
         {viewer.status === "connecting" && (
           <div className="connecting">
@@ -514,6 +531,11 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
               />
             </div>
             <div className="hud-right">
+              {zoom.zoomed && (
+                <button className="btn btn-ghost" type="button" onClick={zoom.reset} title="Voltar ao tamanho normal (tecla 0)">
+                  {zoom.view.scale.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}× · Redefinir
+                </button>
+              )}
               <button className="btn btn-ghost" type="button" onClick={copy}>
                 Copiar link
               </button>

@@ -8,6 +8,7 @@ Share your screen with one link. Streams start from a Discord command or the Win
 - With `/share`, the browser keeps the secret that proves you own the room in `localStorage`. Click "Share your screen", pick a window in the browser's picker, and the link is on your clipboard.
 - Before connecting, each viewer picks a nickname or joins as a visitor. The browser remembers the choice only if asked to.
 - While watching, the title says how the video is arriving for that person: P2P, via Cloudflare, or via another relay.
+- Viewers can zoom their own picture up to 4x: wheel or pinch to zoom, drag to move, double click or tap (or `0`) to reset. It enlarges what arrives, so it adds no detail, and nobody else sees it. It does not apply to the iPhone's own full screen player.
 - The website is in Portuguese. The Discord bot's messages are in English.
 - The link carries Open Graph tags, so Discord shows "Name is sharing their screen", a live frame from the stream, and a viewer count. The `?v=` query string changes per session so Discord re-fetches the embed instead of showing a cached card.
 - Viewers connect over WebRTC straight to the sharer's browser. Signaling goes through a Cloudflare Durable Object (one per room) over WebSockets. Media never touches a server unless a TURN relay is needed.
