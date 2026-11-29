@@ -366,12 +366,11 @@ impl KeepApp {
                         self.start_stream();
                     }
                 });
-                ui.vertical_centered(|ui| {
-                    ui.weak("É preciso estar em um canal de voz.");
-                    if let Some((Some(keys), true)) = self.hotkey {
+                if let Some((Some(keys), true)) = self.hotkey {
+                    ui.vertical_centered(|ui| {
                         ui.weak(format!("Atalho: {keys}"));
-                    }
-                });
+                    });
+                }
             }
         }
     }

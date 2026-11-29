@@ -276,6 +276,9 @@ fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Res
 /// As mensagens do servidor vêm em inglês.
 fn translate(status: u16, message: &str) -> String {
     let known = match status {
+        403 if message.starts_with("You cannot stream yet") => {
+            "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar."
+        }
         403 => "Sua conta não está em um servidor autorizado.",
         404 => "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.",
         409 => "Entre em um canal de voz do Discord e tente de novo.",
@@ -342,6 +345,10 @@ mod tests {
         assert!(
             translate(502, "The bot could not post in the announcement channel.").contains("bot")
         );
+        // Quem está no servidor, mas retido por ele, precisa saber o motivo.
+        let held = translate(403, "You cannot stream yet: accept the server rules.");
+        assert!(held.contains("regras") && held.contains("castigo"), "{held}");
+        assert!(translate(403, "You are not a member.").contains("autorizado"));
     }
 
     #[test]
