@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { MAX_ZOOM, NORMAL, clampView, moveView, pictureSize, resizeView, type Frame, type View } from "../src/app/zoom";
+import {
+  MAX_ZOOM,
+  NORMAL,
+  clampView,
+  isZoomed,
+  moveView,
+  pictureSize,
+  resizeView,
+  takesTyping,
+  zoomLabel,
+  zoomPhase,
+  zoomTransform,
+  type Frame,
+  type View
+} from "../src/app/zoom";
 
 /** A 16:9 video in a player of the same shape. */
 const wide: Frame = { player: { width: 1000, height: 562.5 }, video: { width: 1920, height: 1080 } };
@@ -64,6 +78,37 @@ describe("zoom", () => {
     expect(resizeView(NORMAL, wide, full)).toEqual(NORMAL);
     // Another source, narrower: the view is brought within its edges.
     const narrow: Frame = { ...wide, video: { width: 1080, height: 1080 } };
-    expect(Math.abs(resizeView(view, wide, narrow).x)).toBeLessThanOrEqual((562.5 * 2 - 1000) / 2);
+    expect(resizeView(view, wide, narrow).x).toBeCloseTo((562.5 * 2 - 1000) / 2);
+  });
+
+  it("never calls the normal size zoomed", () => {
+    for (let scale = 1; scale <= MAX_ZOOM; scale += 0.001) {
+      const view = { scale, x: 0, y: 0 };
+      if (isZoomed(view)) expect(zoomLabel(view), String(scale)).not.toBe("1×");
+    }
+    expect(isZoomed({ scale: 1.1, x: 0, y: 0 })).toBe(true);
+    expect(zoomLabel({ scale: 2.4596, x: 0, y: 0 })).toBe("2,5×");
+  });
+
+  it("follows the gesture from the first movement, before it counts as zoomed", () => {
+    expect(zoomTransform(NORMAL)).toBeUndefined();
+    expect(zoomTransform({ scale: 1.02, x: 3, y: -2 })).toBe("translate(3px, -2px) scale(1.02)");
+  });
+
+  it("keeps the shortcuts after the volume or a checkbox was used", () => {
+    expect(takesTyping("INPUT", "text")).toBe(true);
+    expect(takesTyping("INPUT", "search")).toBe(true);
+    expect(takesTyping("TEXTAREA")).toBe(true);
+    expect(takesTyping("SELECT")).toBe(true);
+    expect(takesTyping("INPUT", "range")).toBe(false);
+    expect(takesTyping("INPUT", "checkbox")).toBe(false);
+    expect(takesTyping("BUTTON", "button")).toBe(false);
+  });
+
+  it("holds the view while reconnecting and drops it when the live is over", () => {
+    expect(zoomPhase("live")).toBe("on");
+    expect(zoomPhase("connecting")).toBe("held");
+    expect(zoomPhase("joining")).toBe("held");
+    for (const status of ["waiting", "ended", "error"] as const) expect(zoomPhase(status)).toBe("off");
   });
 });

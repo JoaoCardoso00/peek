@@ -2,7 +2,8 @@
  * Zoom for the person watching: only their picture is enlarged, in their browser.
  * Nothing is sent to the host or to the room.
  */
-import { useCallback, useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { ViewerStatus } from "./useViewer";
 
 export const MAX_ZOOM = 4;
 /** Zoom per pixel of wheel movement; a trackpad pinch arrives in much smaller steps. */
@@ -82,20 +83,61 @@ export function resizeView(view: View, before: Frame, after: Frame): View {
   return clampView({ scale: view.scale, x, y }, after);
 }
 
+/** Less than this still reads "1×", and is too little to call zoomed. */
+const NOTICEABLE = 1.05;
+
+export const isZoomed = (view: View) => view.scale >= NOTICEABLE;
+
+export const zoomLabel = (view: View) => `${view.scale.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}×`;
+
+/** The CSS that shows a view; nothing at the normal size. */
+export const zoomTransform = (view: View) =>
+  view.scale > 1 ? `translate(${view.x}px, ${view.y}px) scale(${view.scale})` : undefined;
+
+/** Inputs that never receive text, so they leave the shortcuts alone. */
+const NOT_TEXT = ["range", "checkbox", "radio", "button", "submit", "reset"];
+
+/** Whether keys pressed in this element are text, not shortcuts. */
+export function takesTyping(tag: string, type = ""): boolean {
+  const name = tag.toLowerCase();
+  if (name === "textarea" || name === "select") return true;
+  return name === "input" && !NOT_TEXT.includes(type.toLowerCase());
+}
+
+/**
+ * `on`: gestures work. `held`: the connection is coming back, the view waits for it.
+ * `off`: the live is over for this person, back to the normal size.
+ */
+export type ZoomPhase = "on" | "held" | "off";
+
+export function zoomPhase(status: ViewerStatus): ZoomPhase {
+  if (status === "live") return "on";
+  return status === "connecting" || status === "joining" ? "held" : "off";
+}
+
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const middle = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
 /**
- * Wheel, drag, pinch, double click or tap and the + - 0 keys over the video, while `active`.
- * Leaving the live goes back to the normal size.
+ * Wheel, drag, pinch, double click or tap and the + - 0 keys over the video, while the phase
+ * is `on`. Leaving the live goes back to the normal size.
  */
 export function useZoom(
   playerRef: RefObject<HTMLElement | null>,
   videoRef: RefObject<HTMLVideoElement | null>,
-  active: boolean
+  phase: ZoomPhase
 ) {
   const [view, setView] = useState(NORMAL);
   const [dragging, setDragging] = useState(false);
+  /** The player and video the view was last fitted to; it outlives a reconnection. */
+  const shown = useRef<Frame | null>(null);
+  const active = phase === "on";
+
+  useEffect(() => {
+    if (phase !== "off") return;
+    shown.current = null;
+    setView(NORMAL);
+  }, [phase]);
 
   useEffect(() => {
     const player = playerRef.current;
@@ -116,13 +158,16 @@ export function useZoom(
     };
     const reset = () => setView(NORMAL);
 
-    let shown = measure();
     const resized = () => {
-      const before = shown;
       const after = measure();
-      shown = after;
+      const before = shown.current ?? after;
+      // A new connection has no resolution until its first picture: wait for it.
+      if (!after.video.width && before.video.width) return;
+      shown.current = after;
       setView((now) => resizeView(now, before, after));
     };
+    // The player may have changed while the view was on hold.
+    resized();
     const observer = new ResizeObserver(resized);
     observer.observe(player);
 
@@ -158,6 +203,8 @@ export function useZoom(
     const move = (event: PointerEvent) => {
       const previous = held.get(event.pointerId);
       if (!previous) return;
+      // The button came up somewhere that never told the video, such as a context menu.
+      if (event.pointerType === "mouse" && !(event.buttons & 1)) return up(event);
       const point = pointAt(event);
       const frame = measure();
       if (press && distance(press.point, point) > TAP_SLOP) press = null;
@@ -191,7 +238,8 @@ export function useZoom(
 
     const key = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
+      const { target } = event;
+      if (target instanceof Element && takesTyping(target.tagName, target.getAttribute("type") ?? "")) return;
       if (event.key === "+" || event.key === "=") zoomBy(KEY_STEP, CENTER);
       else if (event.key === "-") zoomBy(1 / KEY_STEP, CENTER);
       else if (event.key === "0") reset();
@@ -204,6 +252,8 @@ export function useZoom(
     video.addEventListener("pointermove", move);
     video.addEventListener("pointerup", up);
     video.addEventListener("pointercancel", up);
+    // Comes after pointerup too, when there is nothing left to release.
+    video.addEventListener("lostpointercapture", up);
     document.addEventListener("keydown", key);
     return () => {
       observer.disconnect();
@@ -214,14 +264,12 @@ export function useZoom(
       video.removeEventListener("pointermove", move);
       video.removeEventListener("pointerup", up);
       video.removeEventListener("pointercancel", up);
+      video.removeEventListener("lostpointercapture", up);
       document.removeEventListener("keydown", key);
-      setView(NORMAL);
       setDragging(false);
     };
   }, [active, playerRef, videoRef]);
 
   const reset = useCallback(() => setView(NORMAL), []);
-  // Rounding leftovers from zooming back out don't count.
-  const zoomed = view.scale > 1.001;
-  return { view, zoomed, dragging, reset };
+  return { view, zoomed: isZoomed(view), dragging, reset };
 }
