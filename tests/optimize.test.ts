@@ -33,7 +33,7 @@ describe("fetchIceServers", () => {
   it("asks again after a failure, for another room, and while there is no TURN", async () => {
     const fetcher = server([TURN]);
     await fetchIceServers("roomone");
-    await fetchIceServers("roomone", true);
+    await fetchIceServers("roomone", { fresh: true });
     await fetchIceServers("roomtwo");
     expect(fetcher).toHaveBeenCalledTimes(3);
 
@@ -43,11 +43,29 @@ describe("fetchIceServers", () => {
     expect(stunOnly).toHaveBeenCalledTimes(2);
   });
 
+  it("does not carry one live's credentials into the next, and tells the streamer apart", async () => {
+    const calls: Array<RequestInit | undefined> = [];
+    let session = "first";
+    vi.stubGlobal("window", { location: { href: "https://keep.test/s/x" } });
+    vi.stubGlobal("fetch", async (_: unknown, init?: RequestInit) => {
+      calls.push(init);
+      return Response.json({ iceServers: [TURN], session });
+    });
+    await fetchIceServers("counted");
+    await fetchIceServers("counted", { session: "first" });
+    expect(calls).toHaveLength(1);
+    session = "second";
+    await fetchIceServers("counted", { session: "second", token: "secret" });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.headers).toBeUndefined();
+    expect(calls[1]!.headers).toEqual({ "x-peek-token": "secret" });
+  });
+
   it("keeps the saved credentials if a refresh fails", async () => {
     server([TURN]);
     await fetchIceServers("flaky");
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
-    expect(await fetchIceServers("flaky", true)).toEqual([TURN]);
+    expect(await fetchIceServers("flaky", { fresh: true })).toEqual([TURN]);
   });
 });
 
@@ -96,7 +114,7 @@ describe("captureErrorMessage", () => {
   it("explains an audio source that won't start", () => {
     const message = captureErrorMessage(new DOMException("Could not start audio source", "NotReadableError"));
     expect(message).toContain("NotReadableError: Could not start audio source");
-    expect(message).toContain("without system audio");
+    expect(message).toContain("sem o áudio do sistema");
   });
 
   it("reports a capture blocked by the operating system", () => {

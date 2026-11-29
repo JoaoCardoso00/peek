@@ -27,8 +27,9 @@ interface ViewerConnection {
 
 export type HostStatus = "idle" | "starting" | "live";
 
-const AUDIO_UNAVAILABLE = "The selected audio device isn't available, so viewers hear nothing. Check Settings.";
-const AUDIO_LOST = "The audio source stopped, so viewers hear nothing. Check Settings.";
+const AUDIO_UNAVAILABLE =
+  "O dispositivo de áudio escolhido não está disponível, então quem assiste não ouve nada. Confira em Configurações.";
+const AUDIO_LOST = "A fonte de áudio parou, então quem assiste não ouve nada. Confira em Configurações.";
 
 interface Peer {
   pc: RTCPeerConnection;
@@ -37,7 +38,8 @@ interface Peer {
 
 /** A capture that dies this quickly failed to start; the host didn't stop it. */
 const EARLY_END_MS = 3_000;
-const CAPTURE_ENDED_EARLY = "The browser ended the capture right after it started. Try sharing without system audio.";
+const CAPTURE_ENDED_EARLY =
+  "O navegador encerrou a captura logo no começo. Tente compartilhar sem o áudio do sistema.";
 
 export function useHost(roomId: string, token: string, videoRef: React.RefObject<HTMLVideoElement | null>) {
   const [status, setStatus] = useState<HostStatus>("idle");
@@ -55,6 +57,8 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
   const streamRef = useRef<MediaStream | null>(null);
   const settingsRef = useRef<StreamSettings>(DEFAULT_SETTINGS);
   const signalRef = useRef<Signal | null>(null);
+  /** The live on air, for credentials that belong to it. */
+  const sessionRef = useRef("");
   const peersRef = useRef<Map<string, Peer>>(new Map());
   /** Offers still waiting on ICE config, so a viewer that leaves meanwhile gets none. */
   const pendingRef = useRef<Map<string, symbol>>(new Map());
@@ -106,7 +110,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
       // the room is live, and they expire during long streams.
       const ticket = Symbol();
       pendingRef.current.set(viewerId, ticket);
-      const iceServers = await fetchIceServers(roomId);
+      const iceServers = await fetchIceServers(roomId, { session: sessionRef.current, token });
       if (pendingRef.current.get(viewerId) !== ticket) return;
       pendingRef.current.delete(viewerId);
       // Read the stream after the wait: it may have been stopped or swapped.
@@ -150,7 +154,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         closePeer(viewerId);
       }
     },
-    [closePeer, roomId, tuneSenders]
+    [closePeer, roomId, token, tuneSenders]
   );
 
   const releaseStream = useCallback((stream: MediaStream | null) => {
@@ -294,7 +298,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
         }
         case "error": {
           const code = String(frame.code);
-          if (code === "replaced" || code === "taken") stop(String(frame.message));
+          if (code === "replaced" || code === "taken" || code === "not-issued") stop(String(frame.message));
           return;
         }
         default:
@@ -312,6 +316,7 @@ export function useHost(roomId: string, token: string, videoRef: React.RefObject
     setError(null);
     const nextSession = Date.now().toString(36);
     setSession(nextSession);
+    sessionRef.current = nextSession;
     const shareLink = `${window.location.origin}/s/${roomId}?v=${nextSession}`;
     // Copy inside the click so Safari and Firefox allow it.
     let copied = false;

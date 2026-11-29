@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { VolumeBooster } from "./boost";
-import { getName, getOrCreateViewerKey, getVolume, setName as persistName, setVolume as persistVolume } from "./identity";
+import {
+  getOrCreateViewerKey,
+  getRememberedViewer,
+  getVolume,
+  rememberViewer,
+  setVolume as persistVolume
+} from "./identity";
+import { noteRelayCandidate, routeFromStats, type Route, type Stats } from "./route";
 import { CandidateQueue, fetchIceServers, hasTurnServer, withStereoAudio } from "./rtc";
 import { Signal, signalUrl, type Frame } from "./signal";
 import type { Viewer } from "./useHost";
@@ -10,13 +17,17 @@ export type ViewerStatus = "connecting" | "waiting" | "joining" | "live" | "ende
 const JOIN_TIMEOUT_MS = 12_000;
 /** Wait before each automatic reconnect. Once they run out, the viewer gets a "Try again" button. */
 const RETRY_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000];
+/** How often the route is read again: it can change while the connection stays up. */
+const ROUTE_CHECK_MS = 2_000;
 
-export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoElement | null>) {
+export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoElement | null>, initialName: string) {
   const [status, setStatus] = useState<ViewerStatus>("connecting");
-  const [hostName, setHostName] = useState("the host");
+  const [hostName, setHostName] = useState("quem transmite");
   const [viewers, setViewers] = useState<Viewer[]>([]);
   const [you, setYou] = useState<string | null>(null);
-  const [name, setNameState] = useState("");
+  const [name, setNameState] = useState(initialName);
+  const [remember, setRememberState] = useState(() => getRememberedViewer() !== null);
+  const [route, setRoute] = useState<Route>("connecting");
   const [muted, setMuted] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
   const [volume, setVolumeState] = useState(1);
@@ -33,6 +44,11 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   /** Bumped on every closePeer so an offer still waiting on ICE config knows it was superseded. */
   const generation = useRef(0);
   const volumeRef = useRef(1);
+  const nameRef = useRef(initialName);
+  const sessionRef = useRef("");
+  /** Addresses of the relay candidates the host announced. */
+  const remoteRelays = useRef(new Set<string>());
+  const routeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   /** What the viewer chose. The element is also muted while the booster plays instead of it. */
   const mutedRef = useRef(false);
   const boosterRef = useRef<VolumeBooster | null>(null);
@@ -67,6 +83,10 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
     }
     pcRef.current = null;
     queueRef.current.detach(clearCandidates);
+    if (clearCandidates) remoteRelays.current.clear();
+    if (routeTimer.current) clearInterval(routeTimer.current);
+    routeTimer.current = null;
+    setRoute("connecting");
     if (disconnectTimer.current) clearTimeout(disconnectTimer.current);
     disconnectTimer.current = null;
     if (joinTimer.current) clearTimeout(joinTimer.current);
@@ -86,8 +106,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       const hasTurn = hasTurnServer(iceRef.current);
       setError(
         hasTurn
-          ? "Keep could not establish a media connection. Check the network and try again."
-          : "No direct connection could be established, and TURN is unavailable for this Keep deployment."
+          ? "Não foi possível estabelecer a conexão de vídeo. Confira a rede e tente de novo."
+          : "Não houve conexão direta, e a retransmissão não está disponível neste Keep."
       );
       setStatus("error");
       return;
@@ -149,13 +169,22 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       // Ask per offer: an early viewer may have fetched ICE config while the room was
       // still waiting. Saved TURN credentials are reused unless a connection just failed.
       const current = generation.current;
-      const ice = await fetchIceServers(roomId, automaticRetries.current > 0);
+      const ice = await fetchIceServers(roomId, { fresh: automaticRetries.current > 0, session: sessionRef.current });
       if (generation.current !== current) return;
       iceRef.current = ice;
       const pc = new RTCPeerConnection({ iceServers: ice });
       const queue = queueRef.current;
       queue.attach(pc);
       pcRef.current = pc;
+
+      const checkRoute = async () => {
+        if (pcRef.current !== pc) return;
+        if (pc.connectionState !== "connected") return setRoute("connecting");
+        const stats = await pc.getStats().catch(() => null);
+        if (pcRef.current !== pc || pc.connectionState !== "connected") return;
+        setRoute(stats ? routeFromStats(stats as unknown as Stats, ice, remoteRelays.current) : "unknown");
+      };
+      routeTimer.current = setInterval(() => void checkRoute(), ROUTE_CHECK_MS);
 
       pc.ontrack = (event) => {
         const stream = event.streams[0];
@@ -165,6 +194,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
         if (event.candidate) signal.send({ type: "signal", data: { candidate: event.candidate.toJSON() } });
       };
       pc.onconnectionstatechange = () => {
+        void checkRoute();
         if (pc.connectionState === "connected") {
           if (disconnectTimer.current) clearTimeout(disconnectTimer.current);
           disconnectTimer.current = null;
@@ -209,6 +239,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
           setHostName(String(frame.hostName));
           setViewers((frame.viewers as Viewer[]) ?? []);
           setYou(String(frame.you));
+          sessionRef.current = frame.live ? String(frame.session ?? "") : "";
           if (frame.live) {
             setStatus((s) => (s === "live" || s === "joining" || s === "error" ? s : "joining"));
             // The host owes us an offer. If it never comes, reconnect instead of spinning forever.
@@ -228,8 +259,15 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
         case "signal": {
           const data = frame.data as { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
           if (!data) return;
-          if (data.sdp) void acceptOffer(data.sdp);
-          else if (data.candidate) void queueRef.current.add(data.candidate);
+          if (data.sdp) {
+            for (const line of data.sdp.sdp?.split(/\r?\n/) ?? []) {
+              if (line.startsWith("a=candidate:")) noteRelayCandidate(line, remoteRelays.current);
+            }
+            void acceptOffer(data.sdp);
+          } else if (data.candidate) {
+            noteRelayCandidate(data.candidate.candidate ?? "", remoteRelays.current);
+            void queueRef.current.add(data.candidate);
+          }
           return;
         }
         case "ended":
@@ -254,7 +292,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
 
   const connect = useCallback(() => {
     const signal = new Signal({
-      url: signalUrl(roomId, "viewer", getName() || undefined, getOrCreateViewerKey()),
+      url: signalUrl(roomId, "viewer", nameRef.current || undefined, getOrCreateViewerKey()),
       onOpen: () => undefined,
       onFrame: handleFrame,
       onClose: () => {
@@ -267,7 +305,6 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   }, [handleFrame, roomId]);
 
   useEffect(() => {
-    setNameState(getName());
     volumeRef.current = getVolume();
     setVolumeState(volumeRef.current);
     let cancelled = false;
@@ -330,12 +367,38 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   }, [applyOutput]);
 
   const setName = useCallback((value: string) => {
-    persistName(value);
-    setNameState(value);
-    signalRef.current?.send({ type: "name", name: value });
+    const chosen = value.trim().slice(0, 32);
+    if (chosen === nameRef.current) return;
+    nameRef.current = chosen;
+    setNameState(chosen);
+    if (getRememberedViewer() !== null) rememberViewer(chosen);
+    signalRef.current?.send({ type: "name", name: chosen });
+  }, []);
+
+  const setRemember = useCallback((keep: boolean) => {
+    rememberViewer(keep ? nameRef.current : null);
+    setRememberState(keep);
   }, []);
 
   const retry = useCallback(() => rejoin(false), [rejoin]);
 
-  return { status, hostName, viewers, you, name, setName, muted, hasAudio, volume, setVolume, unmute, mute, error, retry };
+  return {
+    status,
+    hostName,
+    viewers,
+    you,
+    name,
+    setName,
+    remember,
+    setRemember,
+    route,
+    muted,
+    hasAudio,
+    volume,
+    setVolume,
+    unmute,
+    mute,
+    error,
+    retry
+  };
 }

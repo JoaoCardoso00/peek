@@ -6,6 +6,7 @@ import { ROOM_ID } from "./lib/names";
 
 export { DirectoryDO } from "./do/directory";
 export { RoomDO } from "./do/room";
+export { UsageDO } from "./do/usage";
 
 /**
  * Custom Worker entry. WebSocket upgrades go straight to the room's Durable

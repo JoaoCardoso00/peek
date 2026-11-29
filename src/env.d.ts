@@ -13,7 +13,9 @@ interface PeekOptionalVars {
   DISCORD_GUILD_IDS?: string;
   // Kept for existing deployments while they migrate to DISCORD_GUILD_IDS.
   DISCORD_GUILD_ID?: string;
-  // Windows app (keep-app): Discord login, and where /app points people to download it.
+  // Windows app (keep-app): where the bot announces its streams, Discord login, and where
+  // /app points people to download it.
+  DISCORD_ANNOUNCE_CHANNEL_ID?: string;
   DISCORD_APPLICATION_ID?: string;
   DISCORD_CLIENT_SECRET?: string;
   APP_DOWNLOAD_URL?: string;

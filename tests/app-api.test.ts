@@ -3,14 +3,17 @@ import { describe, expect, it } from "vitest";
 import { APP_REDIRECT_URI, handleAppRequest, type AppBindings } from "../src/lib/app";
 
 const APP_ID = "111";
-const CHANNEL = "555";
+/** The call the person is in, and the channel where streams are announced. */
+const CALL = "555";
+const CHANNEL = "777";
 
 const bindings: AppBindings = {
   ROOMS: (env as unknown as AppBindings).ROOMS,
   DISCORD_APPLICATION_ID: APP_ID,
   DISCORD_CLIENT_SECRET: "secret",
   DISCORD_BOT_TOKEN: "bot",
-  DISCORD_GUILD_IDS: "888, 999"
+  DISCORD_GUILD_IDS: "888, 999",
+  DISCORD_ANNOUNCE_CHANNEL_ID: CHANNEL
 };
 
 interface Call {
@@ -36,7 +39,7 @@ const me: [number, unknown] = [200, { application: { id: APP_ID }, user: { id: "
 const goodRoutes: Record<string, [number, unknown]> = {
   "GET /oauth2/@me": me,
   // Not in a call in the first server (the default 404), in one in the second.
-  "GET /guilds/999/voice-states/42": [200, { channel_id: CHANNEL }],
+  "GET /guilds/999/voice-states/42": [200, { channel_id: CALL }],
   "GET /guilds/999/members/42": [200, { nick: "Aninha", avatar: null }],
   [`POST /channels/${CHANNEL}/messages`]: [200, { id: "7" }]
 };
@@ -99,7 +102,7 @@ describe("app login", () => {
 });
 
 describe("app rooms", () => {
-  it("creates a room and posts its card where the person is talking", async () => {
+  it("creates a room and posts its card in the announcement channel, not in the call", async () => {
     const { calls, fetcher } = discord(goodRoutes);
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, fetcher);
     expect(response.status).toBe(200);
@@ -108,7 +111,9 @@ describe("app rooms", () => {
     expect(body.roomUrl).toBe(`https://keep.example/s/${body.roomId}`);
     expect(body.token).toHaveLength(32);
 
-    const sent = calls.find((call) => call.init?.method === "POST")!;
+    const posts = calls.filter((call) => call.init?.method === "POST");
+    expect(posts).toHaveLength(1);
+    const sent = posts[0]!;
     expect(sent.url).toContain(`/channels/${CHANNEL}/messages`);
     expect(JSON.parse(String(sent.init!.body)).embeds[0].author.name).toBe("Aninha");
 
@@ -154,6 +159,34 @@ describe("app rooms", () => {
     const muted = discord({ ...goodRoutes, [`POST /channels/${CHANNEL}/messages`]: [403, {}] });
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, muted.fetcher);
     expect(response.status).toBe(502);
+    expect(((await response.json()) as { error: string }).error).toMatch(/^The bot could not post/);
+  });
+
+  it("posts nothing when the app asks, even if the bot cannot post", async () => {
+    const muted = discord({ ...goodRoutes, [`POST /channels/${CHANNEL}/messages`]: [403, {}] });
+    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, muted.fetcher);
+    expect(response.status).toBe(200);
+    expect(muted.calls.some((call) => call.init?.method === "POST")).toBe(false);
+    const { roomId } = (await response.json()) as { roomId: string };
+    const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+    expect(await runInDurableObject(room, (_, state) => state.storage.get("discordMessages"))).toBeUndefined();
+  });
+
+  it("still asks for a call when nothing will be announced", async () => {
+    const silent = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [404, { code: 10065 }] });
+    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, silent.fetcher);
+    expect(response.status).toBe(409);
+  });
+
+  it("is not configured without the announcement channel", async () => {
+    const { calls, fetcher } = discord(goodRoutes);
+    const response = await handleAppRequest(
+      post("/api/app/rooms", undefined, "access"),
+      { ...bindings, DISCORD_ANNOUNCE_CHANNEL_ID: undefined },
+      fetcher
+    );
+    expect(response.status).toBe(503);
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -230,8 +263,12 @@ describe("app live list", () => {
       const { roomId } = (await response.json()) as { roomId: string };
       const room = withList.ROOMS.get(withList.ROOMS.idFromName(roomId));
 
-      const stored = await runInDurableObject(room, (_, state) => state.storage.get<{ listing?: unknown }>("state"));
+      const stored = await runInDurableObject(room, (_, state) =>
+        state.storage.get<{ listing?: unknown; hostId?: string }>("state")
+      );
       expect(Boolean(stored?.listing)).toBe(listed);
+      // Relay traffic is counted for the streamer even when the live is not listed.
+      expect(stored?.hostId).toBe("42");
     }
   });
 });
@@ -275,7 +312,8 @@ describe("app relay usage", () => {
       state: "ok",
       usedBytes: 12_000_000_000,
       limitBytes: 750_000_000_000,
-      windowDays: 31
+      windowDays: 31,
+      owner: false
     });
     expect(text).not.toContain("token");
   });
@@ -291,7 +329,8 @@ describe("app relay usage", () => {
     const { calls, fetcher } = services(1);
     const response = await handleAppRequest(get("access"), bindings, fetcher);
     expect(await response.json()).toMatchObject({ state: "off", usedBytes: null });
-    expect(calls).toHaveLength(1);
+    // Who the person is and who owns the app, but no analytics.
+    expect(calls.some((url) => url.includes("graphql"))).toBe(false);
   });
 
   it("needs a signed-in person before touching analytics", async () => {

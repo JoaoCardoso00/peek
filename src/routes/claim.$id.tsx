@@ -28,13 +28,13 @@ function ClaimRoom() {
     <main className="stage" data-state={invalid ? "error" : "loading"}>
       {invalid ? (
         <section className="panel">
-          <h1>This start link is invalid</h1>
-          <p className="lead">Run /share in Discord to make a new room.</p>
+          <h1>Este link de transmissão não vale</h1>
+          <p className="lead">Use /share no Discord para criar uma sala nova.</p>
         </section>
       ) : (
         <div className="connecting">
           <span className="spinner" aria-hidden="true" />
-          <span>Opening your room</span>
+          <span>Abrindo a sua sala</span>
         </div>
       )}
     </main>

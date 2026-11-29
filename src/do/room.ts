@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { updateDiscordRoomMessage, type DiscordMessageRef } from "../lib/discord";
 import type { RoomSnapshot } from "../lib/meta";
-import { SESSION, TOKEN, hashToken, safeName, sameHash } from "../lib/names";
+import { SESSION, TOKEN, hashToken, randomId, safeName, sameHash } from "../lib/names";
 import type { Listing, LiveEntry } from "./directory";
+import type { UsageDO } from "./usage";
 
 /*
  * One Durable Object per room. Holds the host's WebSocket, every viewer's
@@ -43,6 +44,12 @@ interface RoomState {
   avatarUrl?: string;
   /** Present when the stream may appear in the app's list of live people. */
   listing?: Listing;
+  /** Set by /share and the app. Only these rooms can go live. */
+  issued?: boolean;
+  /** Discord id of whoever the room was made for. */
+  hostId?: string;
+  /** While live: the opaque id that groups this live's relay traffic. */
+  usage?: { id: string; session: string };
 }
 
 type HostAttachment = { role: "host"; verified: boolean };
@@ -56,7 +63,7 @@ interface ViewerConnection {
 
 const DEFAULT_STATE: RoomState = {
   tokenHash: null,
-  hostName: "Someone",
+  hostName: "Alguém",
   live: false,
   session: "0",
   startedAt: null
@@ -84,6 +91,7 @@ const VIEWER_KEY = /^[A-Za-z0-9_-]{16,64}$/;
 export class RoomDO extends DurableObject<Env> {
   private arming: Promise<void> = Promise.resolve();
   private listing: Promise<void> = Promise.resolve();
+  private recording: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -165,9 +173,26 @@ export class RoomDO extends DurableObject<Env> {
     await this.ctx.storage.delete("hostEndsAt");
     if (!state.live) return;
     state.live = false;
+    const usage = state.usage;
+    delete state.usage;
     await this.save(state);
     for (const { ws } of this.viewerSockets()) this.send(ws, { type: "ended" });
     this.changed();
+    if (usage) await this.recordUsage((ledger) => ledger.ended(usage.id));
+  }
+
+  /**
+   * Writes the list of who streamed what, in order. Called after everyone has been told:
+   * other events run while it waits. A failure there never gets in the way of the live.
+   */
+  private recordUsage(write: (ledger: DurableObjectStub<UsageDO>) => Promise<void>): Promise<void> {
+    this.recording = this.recording
+      .then(async () => {
+        const ledgers = this.env.USAGE;
+        if (ledgers) await write(ledgers.get(ledgers.idFromName("lives")));
+      })
+      .catch((error) => console.error("Could not record the live", error));
+    return this.recording;
   }
 
   // ---- alarm scheduling ----
@@ -227,14 +252,32 @@ export class RoomDO extends DurableObject<Env> {
     };
   }
 
-  async createFromDiscord(token: string, name: string, avatarUrl?: string, listing?: Listing): Promise<boolean> {
+  /** What /api/ice needs: whether to hand out relay credentials, and how to tag them. */
+  async relayAccess(token: string): Promise<{ live: boolean; session?: string; identifier?: string }> {
+    const state = await this.state();
+    if (!state.live) return { live: false };
+    const session = state.session;
+    if (!state.usage) return { live: true, session };
+    const host = TOKEN.test(token) && state.tokenHash !== null && sameHash(state.tokenHash, await hashToken(token));
+    return { live: true, session, identifier: `keep-${state.usage.id}-${host ? "h" : "v"}` };
+  }
+
+  async createFromDiscord(
+    token: string,
+    name: string,
+    avatarUrl?: string,
+    listing?: Listing,
+    hostId?: string
+  ): Promise<boolean> {
     if (!TOKEN.test(token)) return false;
     const state = await this.state();
     if (state.tokenHash !== null) return false;
     state.tokenHash = await hashToken(token);
-    state.hostName = safeName(name, "Someone");
+    state.hostName = safeName(name, "Alguém");
     state.avatarUrl = avatarUrl;
     state.listing = listing;
+    state.hostId = hostId;
+    state.issued = true;
     await this.save(state);
     await this.touch();
     return true;
@@ -293,7 +336,7 @@ export class RoomDO extends DurableObject<Env> {
       // Accept long enough to deliver a protocol error, but do not tag or attach
       // this socket as a viewer. It must never enter presence or TURN bounds.
       this.ctx.acceptWebSocket(server);
-      this.send(server, { type: "error", code: "full", message: "This stream is full." });
+      this.send(server, { type: "error", code: "full", message: "Esta transmissão está lotada." });
       server.close(1008, "full");
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -306,7 +349,7 @@ export class RoomDO extends DurableObject<Env> {
       role: "viewer",
       id,
       viewerKey,
-      name: safeName(url.searchParams.get("name"), sameViewer?.att.name ?? `Guest ${this.viewers().length + 1}`)
+      name: safeName(url.searchParams.get("name"), sameViewer?.att.name ?? `Visitante ${this.viewers().length + 1}`)
     };
     server.serializeAttachment(att);
     this.ctx.acceptWebSocket(server, ["viewer"]);
@@ -326,7 +369,7 @@ export class RoomDO extends DurableObject<Env> {
     try {
       frame = JSON.parse(message);
     } catch {
-      return this.send(ws, { type: "error", code: "bad-json", message: "Frames must be JSON." });
+      return this.send(ws, { type: "error", code: "bad-json", message: "Mensagem inválida." });
     }
     if (typeof frame !== "object" || frame === null) return;
     const att = this.attachment(ws);
@@ -453,20 +496,30 @@ export class RoomDO extends DurableObject<Env> {
         if (att.role !== "host") return;
         const token = String(frame.token ?? "");
         if (!TOKEN.test(token)) {
-          return this.send(ws, { type: "error", code: "bad-request", message: "Invalid token." });
+          return this.send(ws, { type: "error", code: "bad-request", message: "Chave de transmissão inválida." });
         }
         const state = await this.state();
-        const hash = await hashToken(token);
-        if (state.tokenHash === null) {
-          state.tokenHash = hash;
-        } else if (!sameHash(state.tokenHash, hash)) {
-          return this.send(ws, { type: "error", code: "taken", message: "Someone else owns this link." });
+        // Connecting never creates a room: otherwise anyone could stream, and use the relay.
+        // Rooms from before `issued` are told apart by the Discord photo, which only
+        // /share and the app ever set.
+        const issued = state.issued || state.avatarUrl !== undefined;
+        if (!issued || state.tokenHash === null) {
+          // A room made in the browser before this rule may still say it is live.
+          if (state.live && !this.hostSocket()) await this.endStream(state);
+          return this.send(ws, {
+            type: "error",
+            code: "not-issued",
+            message: "Este link não transmite. Comece uma nova live com /share no Discord ou pelo app Keep."
+          });
+        }
+        if (!sameHash(state.tokenHash, await hashToken(token))) {
+          return this.send(ws, { type: "error", code: "taken", message: "Este link pertence a outra pessoa." });
         }
         const previous = this.hostSocket();
         if (previous && previous !== ws) {
           // The newer tab wins. Demote the old socket first so its close handler doesn't end the new stream.
           previous.serializeAttachment({ role: "host", verified: false } satisfies HostAttachment);
-          this.send(previous, { type: "error", code: "replaced", message: "You started sharing from another tab." });
+          this.send(previous, { type: "error", code: "replaced", message: "Você começou a transmitir em outra aba." });
           previous.close(1000, "replaced");
         }
         ws.serializeAttachment({ role: "host", verified: true } satisfies HostAttachment);
@@ -476,6 +529,12 @@ export class RoomDO extends DurableObject<Env> {
         await this.ctx.storage.delete(["thumb", "discordThumbSession", "hostEndsAt"]);
         state.live = true;
         state.startedAt = Date.now();
+        state.hostId ??= state.listing?.hostId;
+        // The same session is the same live coming back; a new one replaces it.
+        const replaced = state.usage && state.usage.session !== state.session ? state.usage : undefined;
+        if (state.hostId && (!state.usage || replaced)) {
+          state.usage = { id: randomId(20), session: state.session };
+        }
         await this.save(state);
         await this.touch();
         this.send(ws, { type: "hosted", viewers: this.viewers(), connections: this.viewerConnections() });
@@ -483,6 +542,13 @@ export class RoomDO extends DurableObject<Env> {
           this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
         }
         this.changed();
+        const { usage, hostId, hostName } = state;
+        if (usage && hostId) {
+          await this.recordUsage(async (ledger) => {
+            if (replaced) await ledger.ended(replaced.id);
+            await ledger.started({ id: usage.id, hostId, hostName });
+          });
+        }
         return;
       }
       case "signal": {
@@ -508,7 +574,8 @@ export class RoomDO extends DurableObject<Env> {
           }
           this.changed();
         } else {
-          const name = safeName(frame.name, att.name);
+          // Clearing the nickname goes back to being a visitor.
+          const name = safeName(frame.name, "Visitante");
           const viewerKey = att.viewerKey ?? att.id;
           for (const viewer of this.viewerSockets()) {
             if ((viewer.att.viewerKey ?? viewer.att.id) === viewerKey) {
@@ -524,7 +591,7 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
       default:
-        return this.send(ws, { type: "error", code: "unknown", message: "Unknown frame." });
+        return this.send(ws, { type: "error", code: "unknown", message: "Mensagem desconhecida." });
     }
   }
 }

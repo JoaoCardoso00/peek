@@ -25,6 +25,7 @@ async function open(room: string, role: "host" | "viewer") {
 }
 
 async function goLive(room: string) {
+  await stubFor(room).createFromDiscord(TOKEN, "Host"); // no-op when it already exists
   const host = await open(room, "host");
   host.send({ type: "host", token: TOKEN, name: "Host", session: "s1" });
   await host.until("hosted");

@@ -100,6 +100,10 @@ button {
   transform: scale(0.97);
 }
 
+a.btn {
+  text-decoration: none;
+}
+
 .btn:disabled {
   opacity: 0.6;
   cursor: default;
@@ -439,8 +443,15 @@ button {
   text-transform: uppercase;
 }
 
+.hud-left {
+  min-width: 0;
+}
+
 .hud-name {
+  overflow: hidden;
   font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
 }
 
@@ -516,6 +527,112 @@ button {
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 13px;
+}
+
+.popover-you span {
+  white-space: nowrap;
+}
+
+.popover-hud .popover-you input {
+  flex: 1;
+  min-width: 0;
+}
+
+.popover-remember {
+  margin-top: 8px;
+}
+
+/* Choosing a nickname before joining */
+
+.join {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.text-input {
+  width: 100%;
+  max-width: 320px;
+  min-height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.text-input:focus {
+  border-color: var(--blurple);
+  outline: none;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.check input {
+  accent-color: var(--blurple);
+}
+
+.join-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* How the video is reaching this person */
+
+.route {
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: underline dotted;
+  text-underline-offset: 4px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  cursor: help;
+}
+
+.route-note {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* Long pages, such as the privacy notice */
+
+.document {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 16px 48px;
+}
+
+.document article {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.document h1 {
+  font-size: 24px;
+}
+
+.document h2 {
+  margin-top: 28px;
+  font-size: 17px;
+}
+
+.document li {
+  margin-bottom: 8px;
 }
 
 /* Toast */

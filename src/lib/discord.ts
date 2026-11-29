@@ -134,14 +134,16 @@ export async function createRoom(
   bindings: DiscordBindings,
   name: string,
   avatarUrl?: string,
-  owner?: RoomOwner
+  owner?: RoomOwner,
+  /** Whether the stream may appear in the app's list of live people. */
+  listed = true
 ): Promise<{ roomId: string; token: string; roomUrl: string } | null> {
   const roomId = randomString(10, "abcdefghijklmnopqrstuvwxyz0123456789");
   const token = randomString(32, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
   const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
   const roomUrl = `${publicOrigin(request, bindings.PUBLIC_URL)}/s/${roomId}`;
-  const listing = owner ? { ...owner, roomId, roomUrl } : undefined;
-  if (!(await room.createFromDiscord(token, name, avatarUrl, listing))) return null;
+  const listing = owner && listed ? { ...owner, roomId, roomUrl } : undefined;
+  if (!(await room.createFromDiscord(token, name, avatarUrl, listing, owner?.hostId))) return null;
   return { roomId, token, roomUrl };
 }
 

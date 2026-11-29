@@ -9,37 +9,53 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 /** TURN credentials last two hours; reusing them this long leaves every new connection 90 minutes or more. */
 const ICE_REUSE_MS = 30 * 60 * 1000;
-let iceCache: { roomId: string; at: number; servers: RTCIceServer[] } | null = null;
+let iceCache: { roomId: string; session?: string; at: number; servers: RTCIceServer[] } | null = null;
 const icePending = new Map<string, Promise<RTCIceServer[]>>();
 
-/** `fresh` skips the saved credentials, for retrying after a connection failed. */
-export function fetchIceServers(roomId: string, fresh = false): Promise<RTCIceServer[]> {
-  const saved = iceCache?.roomId === roomId && Date.now() - iceCache.at < ICE_REUSE_MS ? iceCache.servers : null;
+export interface IceRequest {
+  /** Skips the saved credentials, for retrying after a connection failed. */
+  fresh?: boolean;
+  /** The live being joined. Credentials are counted per live, so another one's are not reused. */
+  session?: string;
+  /** The room token, sent by the streamer so their traffic is told apart. */
+  token?: string;
+}
+
+export function fetchIceServers(roomId: string, { fresh, session, token }: IceRequest = {}): Promise<RTCIceServer[]> {
+  const usable =
+    iceCache?.roomId === roomId && Date.now() - iceCache.at < ICE_REUSE_MS && (!session || iceCache.session === session);
+  const saved = usable ? iceCache!.servers : null;
   if (saved && !fresh) return Promise.resolve(saved);
   // Viewers joining together share one request.
-  let pending = icePending.get(roomId);
+  const key = `${roomId} ${session ?? ""}`;
+  let pending = icePending.get(key);
   if (!pending) {
-    pending = requestIceServers(roomId)
-      .then((servers) => {
+    pending = requestIceServers(roomId, token)
+      .then((answer) => {
+        const { servers } = answer;
         // STUN-only answers are never saved: the room may not be live yet.
-        iceCache = hasTurnServer(servers) ? { roomId, at: Date.now(), servers } : null;
+        iceCache = hasTurnServer(servers) ? { roomId, session: answer.session, at: Date.now(), servers } : null;
         return servers;
       })
       .catch(() => saved ?? DEFAULT_ICE_SERVERS)
-      .finally(() => icePending.delete(roomId));
-    icePending.set(roomId, pending);
+      .finally(() => icePending.delete(key));
+    icePending.set(key, pending);
   }
   return pending;
 }
 
-async function requestIceServers(roomId: string): Promise<RTCIceServer[]> {
+async function requestIceServers(roomId: string, token?: string): Promise<{ servers: RTCIceServer[]; session?: string }> {
   const url = new URL("/api/ice", window.location.href);
   url.searchParams.set("room", roomId);
   // Offers wait on this request, so a hung one must not stall the connection.
-  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers: token ? { "x-peek-token": token } : undefined,
+    signal: AbortSignal.timeout(5000)
+  });
   if (!response.ok) throw new Error(`ICE endpoint returned ${response.status}`);
-  const body = (await response.json()) as { iceServers?: RTCIceServer[] };
-  return body.iceServers?.length ? body.iceServers : DEFAULT_ICE_SERVERS;
+  const body = (await response.json()) as { iceServers?: RTCIceServer[]; session?: string };
+  return { servers: body.iceServers?.length ? body.iceServers : DEFAULT_ICE_SERVERS, session: body.session };
 }
 
 export function hasTurnServer(servers: RTCIceServer[]): boolean {
@@ -233,9 +249,9 @@ export function captureErrorMessage(err: unknown): string | null {
   // The same name covers a cancelled picker and an operating system that blocks capture.
   if (name === "NotAllowedError" && !/system/i.test(message)) return null;
   const hint = /audio/i.test(message)
-    ? " Share without system audio, share a browser tab, or pick a device under Audio source."
+    ? " Compartilhe sem o áudio do sistema, compartilhe uma aba do navegador ou escolha outra Fonte de áudio."
     : "";
-  return `Couldn't start the capture (${name}: ${message}).${hint}`;
+  return `Não foi possível iniciar a captura (${name}: ${message}).${hint}`;
 }
 
 /** Opens one input device without the voice processing browsers apply to microphones. Null if unavailable. */

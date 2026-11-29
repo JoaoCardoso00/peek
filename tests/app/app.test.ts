@@ -1,9 +1,12 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import type { RoomDO } from "../../src/do/room";
 
 const TOKEN = "hostsecret_hostsecret_hostsecret";
 
 async function hostRoom(room: string, name: string) {
+  const rooms = (env as unknown as { ROOMS: DurableObjectNamespace<RoomDO> }).ROOMS;
+  await rooms.get(rooms.idFromName(room)).createFromDiscord(TOKEN, name);
   const response = await SELF.fetch(`https://peek.test/ws?room=${room}&role=host`, {
     headers: { Upgrade: "websocket" }
   });
@@ -37,7 +40,7 @@ describe("built app", () => {
   it("renders the private Discord room claim page", async () => {
     const response = await SELF.fetch("https://peek.test/claim/abc123");
     expect(response.status).toBe(200);
-    expect(await response.text()).toContain("Opening your room");
+    expect(await response.text()).toContain("Abrindo a sua sala");
   });
 
   it("renders the landing page with Open Graph tags", async () => {
@@ -46,18 +49,30 @@ describe("built app", () => {
     const html = await response.text();
     expect(html).toContain('property="og:title"');
     expect(html).toContain("https://peek.test/banner.png");
+    expect(html).toContain("/share");
+    expect(html).toContain("keep-app/releases/latest");
   });
 
   it("renders a room page whose embed changes once the host is live", async () => {
     const before = await (await SELF.fetch("https://peek.test/s/embedroom")).text();
-    expect(before).toContain("Someone&#x27;s screen");
+    expect(before).toContain("Tela de Alguém");
     expect(before).toContain("#5865f2");
 
     const ws = await hostRoom("embedroom", "Joao");
     const after = await (await SELF.fetch("https://peek.test/s/embedroom")).text();
-    expect(after).toContain("Joao is sharing their screen");
+    expect(after).toContain("Joao está transmitindo a tela");
     expect(after).toContain("#da373c");
     expect(after).toContain("https://peek.test/banner.png"); // no thumbnail uploaded yet
+    ws.close(1000, "done");
+  });
+
+  it("serves the privacy notice and keeps relay credentials for live rooms", async () => {
+    const privacy = await SELF.fetch("https://peek.test/privacidade");
+    expect(privacy.status).toBe(200);
+    expect(await privacy.text()).toContain("32 dias");
+    const ws = await hostRoom("icelive", "Joao");
+    const body = (await (await SELF.fetch("https://peek.test/api/ice?room=icelive")).json()) as { session?: string };
+    expect(body.session).toBe("sess1");
     ws.close(1000, "done");
   });
 

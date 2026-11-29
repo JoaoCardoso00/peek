@@ -25,7 +25,7 @@ export const TURN_EGRESS_LIMIT_GB = 750;
 const CF_TURN_TTL_SECONDS = 2 * 60 * 60;
 const TURN_USAGE_WINDOW_DAYS = 31;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ACCOUNT_ID = /^[a-f0-9]{32}$/i;
+export const ACCOUNT_ID = /^[a-f0-9]{32}$/i;
 /** A group joining at once shouldn't query analytics once per connection. */
 const USAGE_CACHE_MS = 60 * 1000;
 /** Per fetcher, so each test (and the Worker's global fetch) keeps its own reading. Failures aren't saved. */
@@ -124,13 +124,18 @@ async function recentEgressBytes(env: IceEnv, now: number, fetcher: Fetcher): Pr
   return bytes;
 }
 
-async function cloudflareTurn(keyId: string, apiToken: string, fetcher: Fetcher): Promise<IceServer[]> {
+async function cloudflareTurn(
+  keyId: string,
+  apiToken: string,
+  fetcher: Fetcher,
+  customIdentifier?: string
+): Promise<IceServer[]> {
   const response = await fetcher(
     `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`,
     {
       method: "POST",
       headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ ttl: CF_TURN_TTL_SECONDS })
+      body: JSON.stringify({ ttl: CF_TURN_TTL_SECONDS, customIdentifier })
     }
   );
   if (!response.ok) {
@@ -158,7 +163,13 @@ export async function turnUsage(env: IceEnv, now = Date.now(), fetcher: Fetcher 
   return { ...base, state: used >= base.limitBytes ? "blocked" : "ok", usedBytes: used };
 }
 
-export async function iceServers(env: IceEnv, now = Date.now(), fetcher: Fetcher = fetch): Promise<IceServer[]> {
+/** `customIdentifier` tags the Cloudflare credentials, so their traffic can be added up per live. */
+export async function iceServers(
+  env: IceEnv,
+  now = Date.now(),
+  fetcher: Fetcher = fetch,
+  customIdentifier?: string
+): Promise<IceServer[]> {
   const servers: IceServer[] = env.STUN_URL
     ? [{ urls: env.STUN_URL }]
     : [{ urls: "stun:stun.cloudflare.com:3478" }, { urls: "stun:stun.l.google.com:19302" }];
@@ -173,7 +184,7 @@ export async function iceServers(env: IceEnv, now = Date.now(), fetcher: Fetcher
       console.warn(JSON.stringify({ message: "TURN egress cutoff reached", used, limit }));
       return servers;
     }
-    servers.push(...(await cloudflareTurn(env.CF_TURN_KEY_ID, env.CF_TURN_API_TOKEN, fetcher)));
+    servers.push(...(await cloudflareTurn(env.CF_TURN_KEY_ID, env.CF_TURN_API_TOKEN, fetcher, customIdentifier)));
   } else if (env.TURN_URL) {
     const turn: IceServer = { urls: env.TURN_URL.split(",").map((u) => u.trim()) };
     if (env.TURN_USERNAME) turn.username = env.TURN_USERNAME;

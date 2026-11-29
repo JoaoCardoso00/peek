@@ -1,11 +1,14 @@
 # peek
 
-Share your screen with one link. Two clicks for the person sharing, zero logins for everyone watching. This version uses a Discord guild allowlist for private groups.
+Share your screen with one link. Streams start from a Discord command or the Windows app, and watching needs no login. This version uses a Discord guild allowlist for private groups.
 
 ## How it works
 
-- Every browser gets a personal link (`/s/<id>`) on first visit. The secret that proves you own it lives in `localStorage`. No accounts.
-- Click "Share your screen", pick a window in the browser's picker, and the link is on your clipboard. Paste it in Discord.
+- Only `/share` and the Windows app create rooms that can go live. Opening the website or an arbitrary link never does.
+- With `/share`, the browser keeps the secret that proves you own the room in `localStorage`. Click "Share your screen", pick a window in the browser's picker, and the link is on your clipboard.
+- Before connecting, each viewer picks a nickname or joins as a visitor. The browser remembers the choice only if asked to.
+- While watching, the title says how the video is arriving for that person: P2P, via Cloudflare, or via another relay.
+- The website is in Portuguese. The Discord bot's messages are in English.
 - The link carries Open Graph tags, so Discord shows "Name is sharing their screen", a live frame from the stream, and a viewer count. The `?v=` query string changes per session so Discord re-fetches the embed instead of showing a cached card.
 - Viewers connect over WebRTC straight to the sharer's browser. Signaling goes through a Cloudflare Durable Object (one per room) over WebSockets. Media never touches a server unless a TURN relay is needed.
 - Media: up to 1080p60, 8 Mbps per viewer, with tab or system audio when the browser supports it. Codec order prefers VP9 > H264 > AV1 > VP8.
@@ -68,12 +71,12 @@ Discord sends a signed ping to verify the endpoint. Run `/share` in an allowed s
 
 ### Windows app
 
-The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the chat of the voice channel the streamer is connected to. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
+The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the `DISCORD_ANNOUNCE_CHANNEL_ID` text channel (set in `wrangler.jsonc`), unless the streamer turns the announcement off. The streamer still has to be in a voice channel. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
 
 The app shows who is live (`GET /api/app/lives`, a WebSocket) to signed-in members of the servers in `DISCORD_GUILD_IDS`; each person only sees streams from servers they belong to. Rooms from `/share` are listed too; app users can opt out. A single `DirectoryDO` keeps the list, added by the `v2` migration. The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
 
 1. In the Developer Portal, open OAuth2, add the redirect `http://127.0.0.1:53682/callback`, and copy the client secret.
-2. Give the bot View Channel, Send Messages, and Embed Links in the voice channels people stream from.
+2. Give the bot View Channel, Send Messages, and Embed Links in the announcement channel.
 3. Add the two values the app needs, then deploy:
 
 ```sh
@@ -106,10 +109,14 @@ Peek checks the previous 31 days of TURN egress before issuing a two-hour creden
 
 TURN credentials are only issued while the requested room is live. The stream remains direct P2P whenever ICE can establish a direct connection.
 
+### Relay usage per live
+
+Each live gets a random id. TURN credentials carry it as Cloudflare's `customIdentifier`, ending in `-h` for the streamer (who sends the room token to `/api/ice`) and `-v` for everyone watching, so no viewer can be told apart. `UsageDO` is the only list linking an id to the streamer, and deletes each entry 31 days after the live ends (a daily sweep). The owner of the Discord application, and nobody else, can read the totals per streamer and live in the Windows app (`GET /api/app/report?days=1|7|31`). Cloudflare takes a few minutes to count new traffic, and its numbers are approximate. The privacy notice is served at `/privacidade`.
+
 ## Stack
 
 - TanStack Start (React) on Cloudflare Workers via `@cloudflare/vite-plugin`
-- One Durable Object class, `RoomDO`, using the WebSocket Hibernation API
+- Durable Objects: `RoomDO` per room (WebSocket Hibernation API), `DirectoryDO` for the live list, `UsageDO` for the usage report
 - Static assets from `public/`
 - Tests run inside workerd through `@cloudflare/vitest-pool-workers`
 
@@ -146,6 +153,7 @@ Optional variables (set in `wrangler.jsonc` `vars`, or as secrets with `wrangler
 | `DISCORD_PUBLIC_KEY` | Verifies that interactions came from Discord. |
 | `DISCORD_BOT_TOKEN` | Posts and updates the public room card. |
 | `DISCORD_GUILD_IDS` | Comma-separated allowlist of Discord server IDs. |
+| `DISCORD_ANNOUNCE_CHANNEL_ID` | Text channel where the bot announces streams started in the Windows app. |
 | `DISCORD_GUILD_ID` | Legacy single-server setting. It can be used alongside the allowlist during migration. |
 
 Without TURN, viewers behind symmetric NATs (some mobile carriers, some university networks) will not connect. Cloudflare's TURN has a free tier that covers a friend group.
@@ -155,5 +163,5 @@ Without TURN, viewers behind symmetric NATs (some mobile carriers, some universi
 - The viewer count treats tabs from the same browser profile as one person. Each tab still needs its own WebRTC connection, so it consumes another copy of the sharer's upload.
 - The sharer uploads one copy of the stream per connection. At 8 Mbps that is fine for 3 to 5 open players; past that, the sharer's upload becomes the bottleneck. Swapping the mesh for an SFU (Cloudflare Realtime SFU or LiveKit) is the next step if that matters.
 - Viewers see the sharer's IP unless a TURN relay is forced, which is how any peer-to-peer call works.
-- Room ownership is the token in `localStorage`. Clearing site data means "Get a new link".
+- Room ownership is the token in `localStorage`. After clearing site data, run `/share` again.
 - Screen capture needs a desktop browser. Watching works on phones.

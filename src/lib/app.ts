@@ -3,12 +3,14 @@
  *
  * GET  /api/app/oauth  public settings the app needs to start the Discord login
  * POST /api/app/oauth  trades a login code (or refresh token) for tokens; the client secret stays here
- * POST /api/app/rooms  creates a room and posts its card in the chat of the voice channel the person is in;
- *                      { "listed": false } keeps it out of the live list
+ * POST /api/app/rooms  creates a room for someone in a call and posts its card in the announcement channel;
+ *                      { "listed": false } keeps it out of the live list, { "announce": false } posts nothing
  * GET  /api/app/lives  WebSocket with who is live in the servers the person belongs to
  * GET  /api/app/usage  how much of the Cloudflare TURN allowance was used, for anyone signed in to the app
+ * GET  /api/app/report relay traffic per streamer and live (?days=1|7|31), only for the application's owner
  */
 import { GUILDS_HEADER } from "../do/directory";
+import type { UsageDO } from "../do/usage";
 import {
   DISCORD_API,
   configuredGuildIds,
@@ -21,6 +23,7 @@ import {
 } from "./discord";
 import { turnUsage, type IceEnv } from "./ice";
 import { safeName } from "./names";
+import { REPORT_DAYS, usageReport } from "./report";
 
 /** Where the app listens for Discord's answer. Must be listed under OAuth2 Redirects in the portal. */
 export const APP_REDIRECT_URI = "http://127.0.0.1:53682/callback";
@@ -34,6 +37,7 @@ type Fetcher = typeof fetch;
 export interface AppBindings extends DiscordBindings, IceEnv {
   DISCORD_APPLICATION_ID?: string;
   DISCORD_CLIENT_SECRET?: string;
+  USAGE?: DurableObjectNamespace<UsageDO>;
 }
 
 export async function handleAppRequest(request: Request, bindings: AppBindings, fetcher: Fetcher = fetch): Promise<Response> {
@@ -43,6 +47,7 @@ export async function handleAppRequest(request: Request, bindings: AppBindings, 
     if (path === "/api/app/oauth" && request.method === "POST") return await exchangeToken(request, bindings, fetcher);
     if (path === "/api/app/rooms" && request.method === "POST") return await createStreamRoom(request, bindings, fetcher);
     if (path === "/api/app/usage" && request.method === "GET") return await relayUsage(request, bindings, fetcher);
+    if (path === "/api/app/report" && request.method === "GET") return await relayReport(request, bindings, fetcher);
     if (path === "/api/app/lives" && request.method === "GET") return await watchLives(request, bindings, fetcher);
   } catch (error) {
     console.error("App request failed", path, error);
@@ -134,8 +139,9 @@ async function identify(accessToken: string, clientId: string, fetcher: Fetcher)
 async function createStreamRoom(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {
   const clientId = bindings.DISCORD_APPLICATION_ID;
   const botToken = bindings.DISCORD_BOT_TOKEN;
+  const channelId = bindings.DISCORD_ANNOUNCE_CHANNEL_ID ?? "";
   const guildIds = [...configuredGuildIds(bindings)].filter((id) => /^\d+$/.test(id));
-  if (!clientId || !botToken || guildIds.length === 0) {
+  if (!clientId || !botToken || guildIds.length === 0 || !/^\d+$/.test(channelId)) {
     return fail(503, "The Keep server is not configured for the app.");
   }
 
@@ -144,8 +150,8 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
   const user = await identify(accessToken, clientId, fetcher);
   if (!user) return fail(401, "Sign in with Discord again.");
 
-  const place = await findVoiceChannel(guildIds, user.id, botToken, fetcher);
-  if (!place) {
+  const callGuildId = await findCallGuild(guildIds, user.id, botToken, fetcher);
+  if (!callGuildId) {
     // Say which of the two is missing: being in the server, or being in a call.
     for (const guildId of guildIds) {
       if (await guildMember(guildId, user.id, botToken, fetcher)) {
@@ -154,33 +160,39 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
     }
     return fail(403, "You are not a member of an allowed server.");
   }
-  const member = await guildMember(place.guildId, user.id, botToken, fetcher);
+  const member = await guildMember(callGuildId, user.id, botToken, fetcher);
   if (!member) return fail(403, "You are not a member of an allowed server.");
 
   const hostName = safeName(member.nick ?? user.global_name ?? user.username, "Someone");
-  const avatarUrl = discordAvatarUrl({ guild_id: place.guildId, member: { avatar: member.avatar, user } });
-  const owner = (await wantsListing(request)) ? { guildId: place.guildId, hostId: user.id } : undefined;
-  const created = await createRoom(request, bindings, hostName, avatarUrl, owner);
+  const avatarUrl = discordAvatarUrl({ guild_id: callGuildId, member: { avatar: member.avatar, user } });
+  const { listed, announce } = await roomOptions(request);
+  const owner = { guildId: callGuildId, hostId: user.id };
+  const created = await createRoom(request, bindings, hostName, avatarUrl, owner, listed);
   if (!created) return fail(500, "Could not create the room. Try again.");
 
-  try {
-    await postRoomCard(bindings, place.channelId, created.roomId, created.roomUrl, fetcher);
-  } catch (error) {
-    console.error("Could not publish app room", error);
-    return fail(502, "The bot could not post in your voice channel. Check View Channel, Send Messages, and Embed Links.");
+  if (announce) {
+    try {
+      await postRoomCard(bindings, channelId, created.roomId, created.roomUrl, fetcher);
+    } catch (error) {
+      console.error("Could not publish app room", error);
+      return fail(502, "The bot could not post in the announcement channel. Check View Channel, Send Messages, and Embed Links.");
+    }
   }
   return reply({ ...created, hostName, avatarUrl });
 }
 
-/** Streams are listed unless the app says otherwise; older versions send no body. */
-async function wantsListing(request: Request): Promise<boolean> {
+/** Streams are listed and announced unless the app says otherwise; older versions send less. */
+async function roomOptions(request: Request): Promise<{ listed: boolean; announce: boolean }> {
   const text = await request.text();
-  if (!text || text.length > MAX_BODY) return true;
-  try {
-    return (JSON.parse(text) as { listed?: unknown } | null)?.listed !== false;
-  } catch {
-    return true;
+  let body: { listed?: unknown; announce?: unknown } | null = null;
+  if (text && text.length <= MAX_BODY) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // An unreadable body asks for nothing special.
+    }
   }
+  return { listed: body?.listed !== false, announce: body?.announce !== false };
 }
 
 async function watchLives(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {
@@ -216,21 +228,59 @@ async function relayUsage(request: Request, bindings: AppBindings, fetcher: Fetc
   if (!clientId) return fail(503, "Discord login is not configured on this server.");
   const accessToken = bearer(request);
   if (!accessToken) return fail(401, "Sign in with Discord first.");
-  if (!(await identify(accessToken, clientId, fetcher))) return fail(401, "Sign in with Discord again.");
-  return reply(await turnUsage(bindings, Date.now(), fetcher));
+  const user = await identify(accessToken, clientId, fetcher);
+  if (!user) return fail(401, "Sign in with Discord again.");
+  const [usage, owner] = await Promise.all([
+    turnUsage(bindings, Date.now(), fetcher),
+    isOwner(user.id, bindings, fetcher).catch((error) => {
+      console.error("Could not check the owner", error);
+      return false;
+    })
+  ]);
+  return reply({ ...usage, owner });
+}
+
+/** Relay traffic per streamer and live. Only the owner of the Discord application may see it. */
+async function relayReport(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {
+  const clientId = bindings.DISCORD_APPLICATION_ID;
+  const ledgers = bindings.USAGE;
+  if (!clientId || !bindings.DISCORD_BOT_TOKEN || !ledgers) {
+    return fail(503, "The Keep server is not configured for the app.");
+  }
+  const accessToken = bearer(request);
+  if (!accessToken) return fail(401, "Sign in with Discord first.");
+  const user = await identify(accessToken, clientId, fetcher);
+  if (!user) return fail(401, "Sign in with Discord again.");
+  if (!(await isOwner(user.id, bindings, fetcher))) return fail(403, "Only the owner can see this report.");
+
+  const asked = Number(new URL(request.url).searchParams.get("days"));
+  const days = REPORT_DAYS.find((option) => option === asked) ?? 31;
+  const records = await ledgers.get(ledgers.idFromName("lives")).list();
+  return reply(await usageReport(bindings, records, days, Date.now(), fetcher));
+}
+
+/** Whether this person owns the Discord application, directly or as the owner of its team. */
+async function isOwner(userId: string, bindings: AppBindings, fetcher: Fetcher): Promise<boolean> {
+  const botToken = bindings.DISCORD_BOT_TOKEN;
+  if (!botToken) return false;
+  const response = await fetcher(`${DISCORD_API}/oauth2/applications/@me`, { headers: discordHeaders(botToken) });
+  if (!response.ok) throw new Error(`Discord application lookup failed with ${response.status}`);
+  const application = (await response.json()) as { owner?: { id?: string }; team?: { owner_user_id?: string } | null };
+  const owner = application.team ? application.team.owner_user_id : application.owner?.id;
+  return owner !== undefined && owner === userId;
 }
 
 function bearer(request: Request): string | undefined {
   return /^Bearer ([A-Za-z0-9._-]{1,512})$/.exec(request.headers.get("authorization") ?? "")?.[1];
 }
 
-/** The voice channel the person is connected to, looking only at allowed servers. */
-async function findVoiceChannel(
+/** The allowed server where the person is in a call right now. */
+async function findCallGuild(
   guildIds: string[],
   userId: string,
   botToken: string,
   fetcher: Fetcher
-): Promise<{ guildId: string; channelId: string } | null> {
+): Promise<string | null> {
   for (const guildId of guildIds) {
     const response = await fetcher(`${DISCORD_API}/guilds/${guildId}/voice-states/${userId}`, {
       headers: discordHeaders(botToken)
@@ -239,7 +289,7 @@ async function findVoiceChannel(
     if (response.status === 404 || response.status === 403) continue;
     if (!response.ok) throw new Error(`Discord voice lookup failed with ${response.status}`);
     const state = (await response.json()) as { channel_id?: string | null };
-    if (state.channel_id && /^\d+$/.test(state.channel_id)) return { guildId, channelId: state.channel_id };
+    if (state.channel_id && /^\d+$/.test(state.channel_id)) return guildId;
   }
   return null;
 }

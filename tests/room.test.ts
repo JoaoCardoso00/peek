@@ -1,5 +1,6 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import type { RoomDO } from "../src/do/room";
 
 type Frame = Record<string, unknown> & { type: string };
 
@@ -48,6 +49,12 @@ async function open(room: string, role: "host" | "viewer", name?: string, viewer
   return { ws, next, until, send };
 }
 
+/** What /share and the app do before anyone can go live. */
+async function issue(room: string) {
+  const rooms = (env as unknown as { ROOMS: DurableObjectNamespace<RoomDO> }).ROOMS;
+  expect(await rooms.get(rooms.idFromName(room)).createFromDiscord(TOKEN, "Someone")).toBe(true);
+}
+
 async function snapshot(room: string) {
   const response = await SELF.fetch(`https://peek.test/snapshot?room=${room}`);
   return (await response.json()) as { hostName: string; live: boolean; viewers: number; hasThumb: boolean };
@@ -59,8 +66,25 @@ describe("room signaling", () => {
     expect(response.status).toBe(426);
   });
 
+  it("only lets rooms made by /share or the app go live", async () => {
+    const room = "justvisit";
+    const viewer = await open(room, "viewer", "Ana");
+    await viewer.until("state");
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Anyone", session: "s1" });
+    await expect(host.until("error")).resolves.toMatchObject({ code: "not-issued" });
+    expect(await snapshot(room)).toMatchObject({ live: false });
+
+    // Asking again changes nothing: the attempt did not claim the room.
+    await issue(room);
+    host.send({ type: "host", token: TOKEN, name: "Owner", session: "s2" });
+    await host.until("hosted");
+    expect(await snapshot(room)).toMatchObject({ live: true, hostName: "Owner" });
+  });
+
   it("tells an early viewer to wait, then flips to live when the host arrives", async () => {
     const room = "waitroom1";
+    await issue(room);
     const viewer = await open(room, "viewer", "Ana");
     const state = await viewer.until("state");
     expect(state.live).toBe(false);
@@ -79,6 +103,7 @@ describe("room signaling", () => {
 
   it("relays SDP and ICE between the host and one viewer, and only that viewer", async () => {
     const room = "relayroom";
+    await issue(room);
     const host = await open(room, "host");
     host.send({ type: "host", token: TOKEN, name: "Host", session: "s1" });
     await host.until("hosted");
@@ -112,6 +137,7 @@ describe("room signaling", () => {
 
   it("counts tabs from the same browser once while signaling every connection", async () => {
     const room = "sametabs";
+    await issue(room);
     const viewerKey = "same_browser_viewer_123";
     const first = await open(room, "viewer", "Ana", viewerKey);
     const second = await open(room, "viewer", "Ana", viewerKey);
@@ -141,6 +167,7 @@ describe("room signaling", () => {
 
   it("refuses a second host with the wrong token, and hands over to the same token in a new tab", async () => {
     const room = "ownership";
+    await issue(room);
     const host = await open(room, "host");
     host.send({ type: "host", token: TOKEN, name: "Owner", session: "s1" });
     await host.until("hosted");
@@ -161,6 +188,7 @@ describe("room signaling", () => {
 
   it("ends the stream for viewers when the host disconnects", async () => {
     const room = "byebye";
+    await issue(room);
     const host = await open(room, "host");
     host.send({ type: "host", token: TOKEN, name: "H", session: "s1" });
     await host.until("hosted");
@@ -185,6 +213,7 @@ describe("room signaling", () => {
       }).then((r) => r.text());
 
     expect(await put(TOKEN)).toBe("forbidden"); // nobody owns the room yet
+    await issue(room);
 
     const host = await open(room, "host");
     host.send({ type: "host", token: TOKEN, name: "H", session: "s1" });

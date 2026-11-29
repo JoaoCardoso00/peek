@@ -3,6 +3,7 @@ import { ROOM_ID } from "../src/lib/names";
 
 export { DirectoryDO } from "../src/do/directory";
 export { RoomDO } from "../src/do/room";
+export { UsageDO } from "../src/do/usage";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

@@ -170,7 +170,8 @@ describe("Discord interactions", () => {
       "Aninha",
       "https://cdn.discordapp.com/avatars/7/abc.png?size=128",
       // Where and who, so the app can list the stream for the same server.
-      { guildId: "42", hostId: "7", roomId: expect.any(String), roomUrl: expect.stringContaining("/s/") }
+      { guildId: "42", hostId: "7", roomId: expect.any(String), roomUrl: expect.stringContaining("/s/") },
+      "7"
     ]);
   });
 });

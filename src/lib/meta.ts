@@ -6,7 +6,7 @@ export interface RoomSnapshot {
   session: string;
   viewers: number;
   hasThumb: boolean;
-  /** Discord photo of whoever ran /share. Absent for rooms made in the browser. */
+  /** Discord photo of whoever started the stream, from /share or the app. */
   avatarUrl?: string;
 }
 
@@ -26,10 +26,10 @@ export const THUMB = { width: 640, height: 360 };
 export function roomMeta(room: RoomSnapshot | null, origin: string, id: string): PageMeta {
   const url = `${origin}/s/${id}`;
   if (room?.live) {
-    const people = room.viewers === 1 ? "1 person" : `${room.viewers} people`;
+    const people = room.viewers === 1 ? "1 pessoa" : `${room.viewers} pessoas`;
     return {
-      title: `${room.hostName} is sharing their screen`,
-      description: `${people} watching. Tap to watch, no login needed.`,
+      title: `${room.hostName} está transmitindo a tela`,
+      description: `${people} assistindo. Toque para assistir, sem login.`,
       image: room.hasThumb ? `${origin}/t/${id}/thumb.jpg?v=${room.session}` : `${origin}/banner.png`,
       imageWidth: room.hasThumb ? THUMB.width : BANNER.width,
       imageHeight: room.hasThumb ? THUMB.height : BANNER.height,
@@ -37,10 +37,10 @@ export function roomMeta(room: RoomSnapshot | null, origin: string, id: string):
       url
     };
   }
-  const name = room?.hostName ?? "Someone";
+  const name = room?.hostName ?? "Alguém";
   return {
-    title: `${name}'s screen`,
-    description: "Not live right now. Tap to wait for the stream, no login needed.",
+    title: `Tela de ${name}`,
+    description: "Não está ao vivo agora. Toque para esperar a transmissão, sem login.",
     image: `${origin}/banner.png`,
     imageWidth: BANNER.width,
     imageHeight: BANNER.height,
@@ -51,8 +51,8 @@ export function roomMeta(room: RoomSnapshot | null, origin: string, id: string):
 
 export function landingMeta(origin: string): PageMeta {
   return {
-    title: "keep. Share your screen with one link",
-    description: "Two clicks to share. Anyone with the link can watch.",
+    title: "keep. Transmita a tela com um link",
+    description: "Comece pelo Discord ou pelo app Keep. Quem tem o link assiste.",
     image: `${origin}/banner.png`,
     imageWidth: BANNER.width,
     imageHeight: BANNER.height,
