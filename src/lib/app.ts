@@ -3,9 +3,12 @@
  *
  * GET  /api/app/oauth  public settings the app needs to start the Discord login
  * POST /api/app/oauth  trades a login code (or refresh token) for tokens; the client secret stays here
- * POST /api/app/rooms  creates a room and posts its card in the chat of the voice channel the person is in
+ * POST /api/app/rooms  creates a room and posts its card in the chat of the voice channel the person is in;
+ *                      { "listed": false } keeps it out of the live list
+ * GET  /api/app/lives  WebSocket with who is live in the servers the person belongs to
  * GET  /api/app/usage  how much of the Cloudflare TURN allowance was used, for anyone signed in to the app
  */
+import { GUILDS_HEADER } from "../do/directory";
 import {
   DISCORD_API,
   configuredGuildIds,
@@ -40,6 +43,7 @@ export async function handleAppRequest(request: Request, bindings: AppBindings, 
     if (path === "/api/app/oauth" && request.method === "POST") return await exchangeToken(request, bindings, fetcher);
     if (path === "/api/app/rooms" && request.method === "POST") return await createStreamRoom(request, bindings, fetcher);
     if (path === "/api/app/usage" && request.method === "GET") return await relayUsage(request, bindings, fetcher);
+    if (path === "/api/app/lives" && request.method === "GET") return await watchLives(request, bindings, fetcher);
   } catch (error) {
     console.error("App request failed", path, error);
     return fail(502, "Could not reach Discord. Try again.");
@@ -155,7 +159,8 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
 
   const hostName = safeName(member.nick ?? user.global_name ?? user.username, "Someone");
   const avatarUrl = discordAvatarUrl({ guild_id: place.guildId, member: { avatar: member.avatar, user } });
-  const created = await createRoom(request, bindings, hostName, avatarUrl);
+  const owner = (await wantsListing(request)) ? { guildId: place.guildId, hostId: user.id } : undefined;
+  const created = await createRoom(request, bindings, hostName, avatarUrl, owner);
   if (!created) return fail(500, "Could not create the room. Try again.");
 
   try {
@@ -165,6 +170,45 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
     return fail(502, "The bot could not post in your voice channel. Check View Channel, Send Messages, and Embed Links.");
   }
   return reply({ ...created, hostName, avatarUrl });
+}
+
+/** Streams are listed unless the app says otherwise; older versions send no body. */
+async function wantsListing(request: Request): Promise<boolean> {
+  const text = await request.text();
+  if (!text || text.length > MAX_BODY) return true;
+  try {
+    return (JSON.parse(text) as { listed?: unknown } | null)?.listed !== false;
+  } catch {
+    return true;
+  }
+}
+
+async function watchLives(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {
+  const clientId = bindings.DISCORD_APPLICATION_ID;
+  const botToken = bindings.DISCORD_BOT_TOKEN;
+  const directories = bindings.DIRECTORY;
+  const guildIds = [...configuredGuildIds(bindings)].filter((id) => /^\d+$/.test(id));
+  if (!clientId || !botToken || !directories || guildIds.length === 0) {
+    return fail(503, "The Keep server is not configured for the app.");
+  }
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return fail(426, "Expected a WebSocket upgrade.");
+  }
+  const accessToken = bearer(request);
+  if (!accessToken) return fail(401, "Sign in with Discord first.");
+  const user = await identify(accessToken, clientId, fetcher);
+  if (!user) return fail(401, "Sign in with Discord again.");
+
+  const memberOf: string[] = [];
+  for (const guildId of guildIds) {
+    if (await guildMember(guildId, user.id, botToken, fetcher)) memberOf.push(guildId);
+  }
+  if (memberOf.length === 0) return fail(403, "You are not a member of an allowed server.");
+
+  // A new request: nothing the client sent can choose the servers.
+  return directories.get(directories.idFromName("lives")).fetch("https://directory/lives", {
+    headers: { Upgrade: "websocket", [GUILDS_HEADER]: memberOf.join(",") }
+  });
 }
 
 async function relayUsage(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {

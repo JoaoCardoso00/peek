@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { updateDiscordRoomMessage, type DiscordMessageRef } from "../lib/discord";
 import type { RoomSnapshot } from "../lib/meta";
 import { SESSION, TOKEN, hashToken, safeName, sameHash } from "../lib/names";
+import type { Listing, LiveEntry } from "./directory";
 
 /*
  * One Durable Object per room. Holds the host's WebSocket, every viewer's
@@ -40,6 +41,8 @@ interface RoomState {
   session: string;
   startedAt: number | null;
   avatarUrl?: string;
+  /** Present when the stream may appear in the app's list of live people. */
+  listing?: Listing;
 }
 
 type HostAttachment = { role: "host"; verified: boolean };
@@ -80,6 +83,7 @@ const VIEWER_KEY = /^[A-Za-z0-9_-]{16,64}$/;
 
 export class RoomDO extends DurableObject<Env> {
   private arming: Promise<void> = Promise.resolve();
+  private listing: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -154,7 +158,7 @@ export class RoomDO extends DurableObject<Env> {
     const host = this.hostSocket();
     if (host) this.send(host, frame);
     for (const { ws } of this.viewerSockets()) this.send(ws, frame);
-    this.discordChanged();
+    this.changed();
   }
 
   private async endStream(state: RoomState): Promise<void> {
@@ -163,7 +167,7 @@ export class RoomDO extends DurableObject<Env> {
     state.live = false;
     await this.save(state);
     for (const { ws } of this.viewerSockets()) this.send(ws, { type: "ended" });
-    this.discordChanged();
+    this.changed();
   }
 
   // ---- alarm scheduling ----
@@ -207,13 +211,30 @@ export class RoomDO extends DurableObject<Env> {
     };
   }
 
-  async createFromDiscord(token: string, name: string, avatarUrl?: string): Promise<boolean> {
+  /** The entry for the list of live people, or null when this room should not be there. */
+  async presence(): Promise<LiveEntry | null> {
+    const state = await this.state();
+    if (!state.live || !state.listing) return null;
+    // A dropped host has a few seconds to return. Without a host or that deadline, the
+    // stream is gone even though nothing said so.
+    if (!this.hostSocket() && (await this.ctx.storage.get<number>("hostEndsAt")) === undefined) return null;
+    return {
+      ...state.listing,
+      name: state.hostName,
+      avatarUrl: state.avatarUrl,
+      viewers: this.viewers().length,
+      startedAt: state.startedAt ?? 0
+    };
+  }
+
+  async createFromDiscord(token: string, name: string, avatarUrl?: string, listing?: Listing): Promise<boolean> {
     if (!TOKEN.test(token)) return false;
     const state = await this.state();
     if (state.tokenHash !== null) return false;
     state.tokenHash = await hashToken(token);
     state.hostName = safeName(name, "Someone");
     state.avatarUrl = avatarUrl;
+    state.listing = listing;
     await this.save(state);
     await this.touch();
     return true;
@@ -236,7 +257,7 @@ export class RoomDO extends DurableObject<Env> {
     const syncedSession = await this.ctx.storage.get<string>("discordThumbSession");
     if (syncedSession !== state.session) {
       await this.ctx.storage.put("discordThumbSession", state.session);
-      this.discordChanged();
+      this.changed();
     }
     return "ok";
   }
@@ -341,8 +362,27 @@ export class RoomDO extends DurableObject<Env> {
     else await this.arm();
   }
 
-  private discordChanged(): void {
+  /** Something people see elsewhere changed: the Discord card and the list of live people. */
+  private changed(): void {
     this.ctx.waitUntil(this.scheduleDiscordSync());
+    this.ctx.waitUntil(this.syncListing());
+  }
+
+  /** Calls run in order, so an older state never overwrites a newer one. */
+  private syncListing(): Promise<void> {
+    this.listing = this.listing
+      .catch(() => undefined)
+      .then(async () => {
+        const { listing } = await this.state();
+        const directories = this.env.DIRECTORY;
+        if (!listing || !directories) return;
+        const directory = directories.get(directories.idFromName("lives"));
+        const entry = await this.presence();
+        if (entry) await directory.publish(entry);
+        else await directory.remove(listing.roomId);
+      })
+      .catch((error) => console.error("Could not update the live list", error));
+    return this.listing;
   }
 
   private async scheduleDiscordSync(): Promise<void> {
@@ -442,7 +482,7 @@ export class RoomDO extends DurableObject<Env> {
         for (const viewer of this.viewerSockets()) {
           this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
         }
-        this.discordChanged();
+        this.changed();
         return;
       }
       case "signal": {
@@ -466,7 +506,7 @@ export class RoomDO extends DurableObject<Env> {
           for (const viewer of this.viewerSockets()) {
             this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
           }
-          this.discordChanged();
+          this.changed();
         } else {
           const name = safeName(frame.name, att.name);
           const viewerKey = att.viewerKey ?? att.id;

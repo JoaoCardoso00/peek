@@ -166,7 +166,12 @@ describe("Discord interactions", () => {
     );
     const response = await handleDiscordInteraction(request, bindings, () => undefined);
     expect(response.status).toBe(200);
-    expect(created[0]!.slice(1)).toEqual(["Aninha", "https://cdn.discordapp.com/avatars/7/abc.png?size=128"]);
+    expect(created[0]!.slice(1)).toEqual([
+      "Aninha",
+      "https://cdn.discordapp.com/avatars/7/abc.png?size=128",
+      // Where and who, so the app can list the stream for the same server.
+      { guildId: "42", hostId: "7", roomId: expect.any(String), roomUrl: expect.stringContaining("/s/") }
+    ]);
   });
 });
 

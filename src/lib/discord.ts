@@ -1,3 +1,4 @@
+import type { DirectoryDO } from "../do/directory";
 import type { RoomSnapshot } from "./meta";
 import { safeName } from "./names";
 
@@ -34,6 +35,13 @@ export interface DiscordMessageRef {
 
 export interface DiscordBindings extends PeekOptionalVars {
   ROOMS: DurableObjectNamespace<import("../do/room").RoomDO>;
+  DIRECTORY?: DurableObjectNamespace<DirectoryDO>;
+}
+
+/** Who a room belongs to, so people in the same server can see it live in the app. */
+export interface RoomOwner {
+  guildId: string;
+  hostId: string;
 }
 
 export async function handleDiscordInteraction(
@@ -100,7 +108,9 @@ async function createShare(
     return ephemeral("The Keep bot is missing its bot token or cannot see this channel.");
   }
 
-  const created = await createRoom(request, bindings, interactionName(interaction), discordAvatarUrl(interaction));
+  const hostId = (interaction.member?.user ?? interaction.user)?.id;
+  const owner = hostId ? { guildId: interaction.guild_id, hostId } : undefined;
+  const created = await createRoom(request, bindings, interactionName(interaction), discordAvatarUrl(interaction), owner);
   if (!created) return ephemeral("Keep could not create the room. Run `/share` again.");
   const { roomId, token, roomUrl } = created;
   const claimUrl = `${publicOrigin(request, bindings.PUBLIC_URL)}/claim/${roomId}#${token}`;
@@ -123,13 +133,16 @@ export async function createRoom(
   request: Request,
   bindings: DiscordBindings,
   name: string,
-  avatarUrl?: string
+  avatarUrl?: string,
+  owner?: RoomOwner
 ): Promise<{ roomId: string; token: string; roomUrl: string } | null> {
   const roomId = randomString(10, "abcdefghijklmnopqrstuvwxyz0123456789");
   const token = randomString(32, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
   const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
-  if (!(await room.createFromDiscord(token, name, avatarUrl))) return null;
-  return { roomId, token, roomUrl: `${publicOrigin(request, bindings.PUBLIC_URL)}/s/${roomId}` };
+  const roomUrl = `${publicOrigin(request, bindings.PUBLIC_URL)}/s/${roomId}`;
+  const listing = owner ? { ...owner, roomId, roomUrl } : undefined;
+  if (!(await room.createFromDiscord(token, name, avatarUrl, listing))) return null;
+  return { roomId, token, roomUrl };
 }
 
 /** Posts the room's card and links it, so the room keeps it up to date. */

@@ -4,6 +4,7 @@ import { handleAppRequest } from "./lib/app";
 import { handleDiscordInteraction } from "./lib/discord";
 import { ROOM_ID } from "./lib/names";
 
+export { DirectoryDO } from "./do/directory";
 export { RoomDO } from "./do/room";
 
 /**

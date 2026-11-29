@@ -1,6 +1,7 @@
 // Test-only Worker: the room Durable Object without the TanStack Start app around it.
 import { ROOM_ID } from "../src/lib/names";
 
+export { DirectoryDO } from "../src/do/directory";
 export { RoomDO } from "../src/do/room";
 
 export default {

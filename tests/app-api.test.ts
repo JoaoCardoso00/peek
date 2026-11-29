@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { APP_REDIRECT_URI, handleAppRequest, type AppBindings } from "../src/lib/app";
 
@@ -154,6 +154,85 @@ describe("app rooms", () => {
     const muted = discord({ ...goodRoutes, [`POST /channels/${CHANNEL}/messages`]: [403, {}] });
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, muted.fetcher);
     expect(response.status).toBe(502);
+  });
+});
+
+describe("app live list", () => {
+  const withList: AppBindings = {
+    ...bindings,
+    DIRECTORY: (env as unknown as AppBindings).DIRECTORY
+  };
+
+  function watch(token?: string, extra: Record<string, string> = {}) {
+    return new Request("https://keep.example/api/app/lives", {
+      headers: { Upgrade: "websocket", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra }
+    });
+  }
+
+  async function firstList(response: Response) {
+    const ws = response.webSocket!;
+    const message = new Promise<string>((resolve) =>
+      ws.addEventListener("message", (event) => resolve(String(event.data)), { once: true })
+    );
+    ws.accept();
+    const list = JSON.parse(await message) as { lives: Array<{ roomId: string }> };
+    ws.close(1000);
+    return list.lives.map((live) => live.roomId);
+  }
+
+  it("needs a signed-in member of an allowed server", async () => {
+    expect((await handleAppRequest(watch(), withList, discord({}).fetcher)).status).toBe(401);
+    const outsider = discord({ "GET /oauth2/@me": me });
+    expect((await handleAppRequest(watch("access"), withList, outsider.fetcher)).status).toBe(403);
+    const plain = new Request("https://keep.example/api/app/lives", { headers: { Authorization: "Bearer access" } });
+    expect((await handleAppRequest(plain, withList, discord(goodRoutes).fetcher)).status).toBe(426);
+  });
+
+  it("lists only the servers the person belongs to, whatever the client claims", async () => {
+    const directory = withList.DIRECTORY!.get(withList.DIRECTORY!.idFromName("lives"));
+    const rooms = withList.ROOMS;
+    // Real rooms, so the directory finds them still live when it checks.
+    for (const [roomId, guildId] of [
+      ["apimine1", "999"],
+      ["apiother", "888"]
+    ] as const) {
+      const room = rooms.get(rooms.idFromName(roomId));
+      const token = "hostsecret_hostsecret_hostsecret";
+      await room.createFromDiscord(token, "Ana", undefined, { roomId, guildId, hostId: "42", roomUrl: "https://x" });
+      const response = await room.fetch(`https://room/ws?room=${roomId}&role=host`, { headers: { Upgrade: "websocket" } });
+      const host = response.webSocket!;
+      const hosted = new Promise((resolve) => host.addEventListener("message", resolve, { once: true }));
+      host.accept();
+      host.send(JSON.stringify({ type: "host", token, name: "Ana", session: "s" }));
+      await hosted;
+      await directory.publish((await room.presence())!);
+    }
+    const response = await handleAppRequest(
+      watch("access", { "x-keep-guilds": "888,999" }),
+      withList,
+      discord(goodRoutes).fetcher
+    );
+    expect(response.status).toBe(101);
+    expect(await firstList(response)).toEqual(["apimine1"]);
+  });
+
+  it("keeps a stream out of the list when the app asks", async () => {
+    for (const [body, listed] of [
+      [{ listed: false }, false],
+      [{ listed: true }, true],
+      [undefined, true]
+    ] as const) {
+      const response = await handleAppRequest(
+        post("/api/app/rooms", body, "access"),
+        withList,
+        discord(goodRoutes).fetcher
+      );
+      const { roomId } = (await response.json()) as { roomId: string };
+      const room = withList.ROOMS.get(withList.ROOMS.idFromName(roomId));
+
+      const stored = await runInDurableObject(room, (_, state) => state.storage.get<{ listing?: unknown }>("state"));
+      expect(Boolean(stored?.listing)).toBe(listed);
+    }
   });
 });
 

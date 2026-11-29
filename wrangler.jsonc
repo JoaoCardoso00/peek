@@ -6,9 +6,15 @@
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "RoomDO" }]
+    "bindings": [
+      { "name": "ROOMS", "class_name": "RoomDO" },
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RoomDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["DirectoryDO"] }
+  ],
   "vars": {
     // Set PUBLIC_URL to your custom domain if the embed image URLs come out wrong behind a proxy.
     // TURN: either CF_TURN_KEY_ID + CF_TURN_API_TOKEN (secret) for Cloudflare's TURN,
