@@ -37,18 +37,38 @@ async function goLive(roomId: string, hostId: string | undefined, session = "s1"
 
 const idOf = (identifier: string | undefined) => identifier!.slice("keep-".length, -2);
 
+/** The relay access of the streamer, whose identifier carries the id of the live. */
+async function asHost(roomId: string): Promise<{ identifier?: string }> {
+  const access = await room(roomId).relayAccess(TOKEN);
+  return access.live ? access : {};
+}
+
+/** Connects to watch and gives back the pass for the relay. */
+async function watch(roomId: string): Promise<string> {
+  const response = await SELF.fetch(`https://peek.test/ws?room=${roomId}&role=viewer`, {
+    headers: { Upgrade: "websocket" }
+  });
+  const ws = response.webSocket!;
+  ws.accept();
+  return new Promise((resolve) =>
+    ws.addEventListener("message", (event) => {
+      const frame = JSON.parse(String(event.data)) as { type: string; pass?: string };
+      if (frame.type === "state") resolve(frame.pass!);
+    })
+  );
+}
+
 describe("relay identifiers", () => {
   it("tags a live's credentials with one opaque id, telling only the streamer apart", async () => {
     expect(await room("tagwaiting").relayAccess(TOKEN)).toEqual({ live: false });
     await goLive("tagroom", "4242");
 
-    const host = await room("tagroom").relayAccess(TOKEN);
-    const viewer = await room("tagroom").relayAccess("");
-    const stranger = await room("tagroom").relayAccess("wrongtoken_wrongtoken_wrong");
+    const host = await asHost("tagroom");
+    const viewer = await room("tagroom").relayAccess("", await watch("tagroom"));
     expect(host.identifier).toMatch(/^keep-[a-z0-9]{20}-h$/);
-    expect(viewer.identifier).toBe(`keep-${idOf(host.identifier)}-v`);
-    expect(stranger.identifier).toBe(viewer.identifier);
-    expect(viewer.session).toBe("s1");
+    expect(viewer).toMatchObject({ identifier: `keep-${idOf(host.identifier)}-v`, session: "s1" });
+    // Without the token or a pass there is nothing to tag.
+    expect(await room("tagroom").relayAccess("wrongtoken_wrongtoken_wrong")).not.toHaveProperty("identifier");
     // Neither the person nor the room can be read from it.
     expect(host.identifier).not.toContain("4242");
     expect(host.identifier).not.toContain("tagroom");
@@ -68,7 +88,7 @@ describe("relay identifiers", () => {
       await ctx.storage.put("state", old);
     });
     await goLive("oldshare", undefined);
-    const id = idOf((await room("oldshare").relayAccess("")).identifier);
+    const id = idOf((await asHost("oldshare")).identifier);
     await vi.waitFor(async () =>
       expect((await ledger().list()).find((item) => item.id === id)).toMatchObject({ hostId: "31" })
     );
@@ -76,12 +96,12 @@ describe("relay identifiers", () => {
 
   it("keeps the id while the same live reconnects, and closes it when the live ends", async () => {
     const first = await goLive("tagkeep", "7");
-    const id = idOf((await room("tagkeep").relayAccess("")).identifier);
+    const id = idOf((await asHost("tagkeep")).identifier);
     await goLive("tagkeep", "7", "s1");
-    expect(idOf((await room("tagkeep").relayAccess("")).identifier)).toBe(id);
+    expect(idOf((await asHost("tagkeep")).identifier)).toBe(id);
 
     const next = await goLive("tagkeep", "7", "s2");
-    const second = idOf((await room("tagkeep").relayAccess("")).identifier);
+    const second = idOf((await asHost("tagkeep")).identifier);
     expect(second).not.toBe(id);
     await vi.waitFor(async () =>
       expect((await ledger().list()).find((item) => item.id === id)!.endedAt).toBeTypeOf("number")

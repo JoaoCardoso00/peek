@@ -175,6 +175,9 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
       await postRoomCard(bindings, channelId, created.roomId, created.roomUrl, fetcher);
     } catch (error) {
       console.error("Could not publish app room", error);
+      // The app never gets this room's token, so nothing could ever use it.
+      const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(created.roomId));
+      await room.discard(created.token).catch((reason) => console.error("Could not discard the room", reason));
       return fail(502, "The bot could not post in the announcement channel. Check View Channel, Send Messages, and Embed Links.");
     }
   }

@@ -5,7 +5,6 @@ export interface RoomSnapshot {
   started: boolean;
   session: string;
   viewers: number;
-  hasThumb: boolean;
   /** Discord photo of whoever started the stream, from /share or the app. */
   avatarUrl?: string;
 }
@@ -21,7 +20,6 @@ export interface PageMeta {
 }
 
 export const BANNER = { width: 1200, height: 630 };
-export const THUMB = { width: 640, height: 360 };
 
 export function roomMeta(room: RoomSnapshot | null, origin: string, id: string): PageMeta {
   const url = `${origin}/s/${id}`;
@@ -30,9 +28,9 @@ export function roomMeta(room: RoomSnapshot | null, origin: string, id: string):
     return {
       title: `${room.hostName} está transmitindo a tela`,
       description: `${people} assistindo. Toque para assistir, sem login.`,
-      image: room.hasThumb ? `${origin}/t/${id}/thumb.jpg?v=${room.session}` : `${origin}/banner.png`,
-      imageWidth: room.hasThumb ? THUMB.width : BANNER.width,
-      imageHeight: room.hasThumb ? THUMB.height : BANNER.height,
+      image: `${origin}/banner.png`,
+      imageWidth: BANNER.width,
+      imageHeight: BANNER.height,
       themeColor: "#da373c",
       url
     };

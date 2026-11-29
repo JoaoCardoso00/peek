@@ -17,20 +17,25 @@ export interface IceRequest {
   fresh?: boolean;
   /** The live being joined. Credentials are counted per live, so another one's are not reused. */
   session?: string;
-  /** The room token, sent by the streamer so their traffic is told apart. */
+  /** The room token, sent by the streamer: it gets the relay and tells their traffic apart. */
   token?: string;
+  /** A viewer's pass from the room, without which there is no relay. */
+  pass?: string;
 }
 
-export function fetchIceServers(roomId: string, { fresh, session, token }: IceRequest = {}): Promise<RTCIceServer[]> {
+export function fetchIceServers(
+  roomId: string,
+  { fresh, session, token, pass }: IceRequest = {}
+): Promise<RTCIceServer[]> {
   const usable =
     iceCache?.roomId === roomId && Date.now() - iceCache.at < ICE_REUSE_MS && (!session || iceCache.session === session);
   const saved = usable ? iceCache!.servers : null;
   if (saved && !fresh) return Promise.resolve(saved);
   // Viewers joining together share one request.
-  const key = `${roomId} ${session ?? ""}`;
+  const key = `${roomId} ${session ?? ""} ${pass ?? ""}`;
   let pending = icePending.get(key);
   if (!pending) {
-    pending = requestIceServers(roomId, token)
+    pending = requestIceServers(roomId, token, pass)
       .then((answer) => {
         const { servers } = answer;
         // STUN-only answers are never saved: the room may not be live yet.
@@ -44,13 +49,20 @@ export function fetchIceServers(roomId: string, { fresh, session, token }: IceRe
   return pending;
 }
 
-async function requestIceServers(roomId: string, token?: string): Promise<{ servers: RTCIceServer[]; session?: string }> {
+async function requestIceServers(
+  roomId: string,
+  token?: string,
+  pass?: string
+): Promise<{ servers: RTCIceServer[]; session?: string }> {
   const url = new URL("/api/ice", window.location.href);
   url.searchParams.set("room", roomId);
+  const proof: Record<string, string> = {};
+  if (token) proof["x-peek-token"] = token;
+  if (pass) proof["x-peek-pass"] = pass;
   // Offers wait on this request, so a hung one must not stall the connection.
   const response = await fetch(url, {
     cache: "no-store",
-    headers: token ? { "x-peek-token": token } : undefined,
+    headers: token || pass ? proof : undefined,
     signal: AbortSignal.timeout(5000)
   });
   if (!response.ok) throw new Error(`ICE endpoint returned ${response.status}`);

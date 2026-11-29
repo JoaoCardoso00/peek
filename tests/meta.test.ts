@@ -5,15 +5,15 @@ import { metaTags, originOf, roomMeta } from "../src/lib/meta";
 import { safeName } from "../src/lib/names";
 
 describe("roomMeta", () => {
-  it("describes a live room with its thumbnail and cache-buster", () => {
+  it("describes a live room with the banner", () => {
     const meta = roomMeta(
-      { hostName: "Joao", live: true, started: true, session: "k9", viewers: 3, hasThumb: true },
+      { hostName: "Joao", live: true, started: true, session: "k9", viewers: 3 },
       "https://peek.example",
       "abc123"
     );
     expect(meta.title).toBe("Joao está transmitindo a tela");
     expect(meta.description).toBe("3 pessoas assistindo. Toque para assistir, sem login.");
-    expect(meta.image).toBe("https://peek.example/t/abc123/thumb.jpg?v=k9");
+    expect(meta.image).toBe("https://peek.example/banner.png");
     expect(meta.themeColor).toBe("#da373c");
   });
 

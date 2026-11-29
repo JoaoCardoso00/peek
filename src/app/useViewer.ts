@@ -46,6 +46,8 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
   const volumeRef = useRef(1);
   const nameRef = useRef(initialName);
   const sessionRef = useRef("");
+  /** Proof for /api/ice that this page is connected to the room. */
+  const passRef = useRef("");
   /** Addresses of the relay candidates the host announced. */
   const remoteRelays = useRef(new Set<string>());
   const routeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -169,7 +171,11 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
       // Ask per offer: an early viewer may have fetched ICE config while the room was
       // still waiting. Saved TURN credentials are reused unless a connection just failed.
       const current = generation.current;
-      const ice = await fetchIceServers(roomId, { fresh: automaticRetries.current > 0, session: sessionRef.current });
+      const ice = await fetchIceServers(roomId, {
+        fresh: automaticRetries.current > 0,
+        session: sessionRef.current,
+        pass: passRef.current
+      });
       if (generation.current !== current) return;
       iceRef.current = ice;
       const pc = new RTCPeerConnection({ iceServers: ice });
@@ -240,6 +246,7 @@ export function useViewer(roomId: string, videoRef: React.RefObject<HTMLVideoEle
           setViewers((frame.viewers as Viewer[]) ?? []);
           setYou(String(frame.you));
           sessionRef.current = frame.live ? String(frame.session ?? "") : "";
+          passRef.current = String(frame.pass ?? "");
           if (frame.live) {
             setStatus((s) => (s === "live" || s === "joining" || s === "error" ? s : "joining"));
             // The host owes us an offer. If it never comes, reconnect instead of spinning forever.

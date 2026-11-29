@@ -23,7 +23,7 @@ import type { UsageDO } from "./usage";
  * server -> host   : { type: "hosted", viewers: Viewer[], connections: ViewerConnection[] }
  * server -> host   : { type: "viewer-joined", id, name }
  * server -> host   : { type: "viewer-left", id }
- * server -> viewer : { type: "state", live, hostName, session, viewers: Viewer[], you }
+ * server -> viewer : { type: "state", live, hostName, session, viewers: Viewer[], you, pass }
  * server -> viewer : { type: "ended" }
  * server -> all    : { type: "viewers", viewers: Viewer[] }
  * server -> all    : { type: "signal", from, data }
@@ -52,8 +52,19 @@ interface RoomState {
   usage?: { id: string; session: string };
 }
 
-type HostAttachment = { role: "host"; verified: boolean };
-type ViewerAttachment = { role: "viewer"; id: string; viewerKey?: string; name: string };
+/** `at` and `ip` are kept only until it proves who it is, to choose which one waiting to close. */
+type HostAttachment = { role: "host"; verified: boolean; at?: number; ip?: string };
+type ViewerAttachment = {
+  role: "viewer";
+  id: string;
+  /** Kept by the browser to be known again. Never sent to anyone: it would let them pose as it. */
+  viewerKey?: string;
+  /** What everyone sees in its place. */
+  publicId?: string;
+  /** Shown to /api/ice to be given the relay, for as long as this connection lasts. */
+  pass?: string;
+  name: string;
+};
 type Attachment = HostAttachment | ViewerAttachment;
 
 interface ViewerConnection {
@@ -72,8 +83,8 @@ const DEFAULT_STATE: RoomState = {
 // This is a private friend-group deployment. The connection cap also bounds
 // how much already-issued TURN traffic can continue after the 750 GB cutoff.
 export const MAX_VIEWERS = 10;
-/** Durable Object storage caps a single value at 128 KiB. */
-export const MAX_THUMB_BYTES = 120_000;
+/** Host connections waiting to prove who they are; more than this closes the oldest. */
+export const MAX_PENDING_HOSTS = 5;
 const IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_FRAME = 64 * 1024;
 const DISCORD_SYNC_DELAY_MS = 750;
@@ -129,11 +140,12 @@ export class RoomDO extends DurableObject<Env> {
     return out;
   }
 
+  /** One entry per browser, however many tabs it has open. */
   private viewers(): Viewer[] {
     const unique = new Map<string, Viewer>();
     for (const { att } of this.viewerSockets()) {
-      const viewerKey = att.viewerKey ?? att.id;
-      if (!unique.has(viewerKey)) unique.set(viewerKey, { id: viewerKey, name: att.name });
+      const id = att.publicId ?? att.id;
+      if (!unique.has(id)) unique.set(id, { id, name: att.name });
     }
     return [...unique.values()];
   }
@@ -150,14 +162,15 @@ export class RoomDO extends DurableObject<Env> {
     }
   }
 
-  private stateFrame(state: RoomState, you: string) {
+  private stateFrame(state: RoomState, viewer: ViewerAttachment) {
     return {
       type: "state",
       live: state.live,
       hostName: state.hostName,
       session: state.session,
       viewers: this.viewers(),
-      you
+      you: viewer.publicId ?? viewer.id,
+      pass: viewer.pass
     };
   }
 
@@ -223,15 +236,12 @@ export class RoomDO extends DurableObject<Env> {
 
   async snapshot(): Promise<RoomSnapshot> {
     const state = await this.state();
-    // Written and deleted together with "thumb", without reading the whole image back.
-    const hasThumb = (await this.ctx.storage.get<string>("discordThumbSession")) !== undefined;
     return {
       hostName: state.hostName,
       live: state.live,
       started: state.startedAt !== null,
       session: state.session,
       viewers: this.viewers().length,
-      hasThumb,
       avatarUrl: state.avatarUrl
     };
   }
@@ -252,14 +262,21 @@ export class RoomDO extends DurableObject<Env> {
     };
   }
 
-  /** What /api/ice needs: whether to hand out relay credentials, and how to tag them. */
-  async relayAccess(token: string): Promise<{ live: boolean; session?: string; identifier?: string }> {
+  /**
+   * What /api/ice needs: whether to hand out relay credentials, and how to tag them. Only
+   * the streamer, by the room token, and people connected to watch, by their pass, get them.
+   */
+  async relayAccess(
+    token: string,
+    pass = ""
+  ): Promise<{ live: boolean; session?: string; relay?: boolean; identifier?: string }> {
     const state = await this.state();
     if (!state.live) return { live: false };
     const session = state.session;
-    if (!state.usage) return { live: true, session };
     const host = TOKEN.test(token) && state.tokenHash !== null && sameHash(state.tokenHash, await hashToken(token));
-    return { live: true, session, identifier: `keep-${state.usage.id}-${host ? "h" : "v"}` };
+    const relay = host || (pass !== "" && this.viewerSockets().some(({ att }) => att.pass === pass));
+    if (!relay || !state.usage) return { live: true, session, relay };
+    return { live: true, session, relay, identifier: `keep-${state.usage.id}-${host ? "h" : "v"}` };
   }
 
   async createFromDiscord(
@@ -290,23 +307,16 @@ export class RoomDO extends DurableObject<Env> {
     await this.scheduleDiscordSync();
   }
 
-  async putThumb(token: string, bytes: ArrayBuffer): Promise<"ok" | "forbidden" | "too-large" | "not-live"> {
-    if (bytes.byteLength > MAX_THUMB_BYTES) return "too-large";
+  /** Removes a room that never went live, such as one whose card could not be posted. */
+  async discard(token: string): Promise<boolean> {
+    if (!TOKEN.test(token)) return false;
+    // Hashed first, so nothing can happen to the room between reading it and deleting it.
+    const hash = await hashToken(token);
     const state = await this.state();
-    if (!state.tokenHash || !TOKEN.test(token)) return "forbidden";
-    if (!sameHash(state.tokenHash, await hashToken(token))) return "forbidden";
-    if (!state.live) return "not-live";
-    await this.ctx.storage.put("thumb", bytes);
-    const syncedSession = await this.ctx.storage.get<string>("discordThumbSession");
-    if (syncedSession !== state.session) {
-      await this.ctx.storage.put("discordThumbSession", state.session);
-      this.changed();
-    }
-    return "ok";
-  }
-
-  async getThumb(): Promise<ArrayBuffer | null> {
-    return (await this.ctx.storage.get<ArrayBuffer>("thumb")) ?? null;
+    if (state.tokenHash === null || state.startedAt !== null || !sameHash(state.tokenHash, hash)) return false;
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    return true;
   }
 
   // ---- WebSocket lifecycle ----
@@ -326,10 +336,20 @@ export class RoomDO extends DurableObject<Env> {
     const server = pair[1];
 
     if (role === "host") {
-      server.serializeAttachment({ role: "host", verified: false } satisfies HostAttachment);
+      const ip = request.headers.get("CF-Connecting-IP") ?? "";
+      this.makeRoomForPendingHost(ip);
+      server.serializeAttachment({ role: "host", verified: false, at: Date.now(), ip } satisfies HostAttachment);
       this.ctx.acceptWebSocket(server, ["host"]);
       return new Response(null, { status: 101, webSocket: client });
     }
+
+    const id = crypto.randomUUID();
+    const requestedViewerKey = url.searchParams.get("viewer") ?? "";
+    const known = VIEWER_KEY.test(requestedViewerKey);
+    // Without a key of its own, one that no browser can ask for: `id` is shown to everyone.
+    const viewerKey = known ? requestedViewerKey : `anon:${id}`;
+    // Before looking at who is here: other connections may arrive while this one waits.
+    const publicId = known ? (await hashToken(viewerKey)).slice(0, 22) : id;
 
     const existing = this.viewerSockets();
     if (existing.length >= MAX_VIEWERS) {
@@ -341,25 +361,42 @@ export class RoomDO extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const id = crypto.randomUUID();
-    const requestedViewerKey = url.searchParams.get("viewer") ?? "";
-    const viewerKey = VIEWER_KEY.test(requestedViewerKey) ? requestedViewerKey : id;
     const sameViewer = existing.find(({ att }) => (att.viewerKey ?? att.id) === viewerKey);
     const att: ViewerAttachment = {
       role: "viewer",
       id,
       viewerKey,
+      publicId,
+      pass: randomId(32),
       name: safeName(url.searchParams.get("name"), sameViewer?.att.name ?? `Visitante ${this.viewers().length + 1}`)
     };
     server.serializeAttachment(att);
     this.ctx.acceptWebSocket(server, ["viewer"]);
 
     const state = await this.state();
-    this.send(server, this.stateFrame(state, viewerKey));
+    this.send(server, this.stateFrame(state, att));
     const host = this.hostSocket();
     if (host) this.send(host, { type: "viewer-joined", id: att.id, name: att.name });
     this.broadcastViewers();
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /**
+   * Makes room for one more connection that has yet to prove it is the streamer. The address
+   * with the most of them waiting loses its oldest, so a flood only pushes itself out.
+   */
+  private makeRoomForPendingHost(newcomer: string): void {
+    const pending = this.ctx.getWebSockets("host").flatMap((ws) => {
+      const att = this.attachment(ws);
+      const waiting = ws.readyState === WebSocket.OPEN && att?.role === "host" && !att.verified;
+      return waiting ? [{ ws, at: att.at ?? 0, ip: att.ip ?? "" }] : [];
+    });
+    const excess = pending.length - MAX_PENDING_HOSTS + 1;
+    if (excess <= 0) return;
+    const count = new Map([[newcomer, 1]]);
+    for (const { ip } of pending) count.set(ip, (count.get(ip) ?? 0) + 1);
+    pending.sort((a, b) => count.get(b.ip)! - count.get(a.ip)! || a.at - b.at);
+    for (const { ws } of pending.slice(0, excess)) ws.close(1008, "too many");
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -515,6 +552,8 @@ export class RoomDO extends DurableObject<Env> {
         if (!sameHash(state.tokenHash, await hashToken(token))) {
           return this.send(ws, { type: "error", code: "taken", message: "Este link pertence a outra pessoa." });
         }
+        // Closed while we were checking: it must not take the place of a live connection.
+        if (ws.readyState !== WebSocket.OPEN) return;
         const previous = this.hostSocket();
         if (previous && previous !== ws) {
           // The newer tab wins. Demote the old socket first so its close handler doesn't end the new stream.
@@ -526,7 +565,7 @@ export class RoomDO extends DurableObject<Env> {
         state.hostName = safeName(frame.name, state.hostName);
         const session = String(frame.session ?? "");
         state.session = SESSION.test(session) ? session : Date.now().toString(36);
-        await this.ctx.storage.delete(["thumb", "discordThumbSession", "hostEndsAt"]);
+        await this.ctx.storage.delete("hostEndsAt");
         state.live = true;
         state.startedAt = Date.now();
         state.hostId ??= state.listing?.hostId;
@@ -538,9 +577,7 @@ export class RoomDO extends DurableObject<Env> {
         await this.save(state);
         await this.touch();
         this.send(ws, { type: "hosted", viewers: this.viewers(), connections: this.viewerConnections() });
-        for (const viewer of this.viewerSockets()) {
-          this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
-        }
+        for (const viewer of this.viewerSockets()) this.send(viewer.ws, this.stateFrame(state, viewer.att));
         this.changed();
         const { usage, hostId, hostName } = state;
         if (usage && hostId) {
@@ -569,9 +606,7 @@ export class RoomDO extends DurableObject<Env> {
           const state = await this.state();
           state.hostName = safeName(frame.name, state.hostName);
           await this.save(state);
-          for (const viewer of this.viewerSockets()) {
-            this.send(viewer.ws, this.stateFrame(state, viewer.att.viewerKey ?? viewer.att.id));
-          }
+          for (const viewer of this.viewerSockets()) this.send(viewer.ws, this.stateFrame(state, viewer.att));
           this.changed();
         } else {
           // Clearing the nickname goes back to being a visitor.

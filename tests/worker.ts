@@ -13,10 +13,6 @@ export default {
     const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
     if (url.pathname === "/ws") return stub.fetch(request);
     if (url.pathname === "/snapshot") return Response.json(await stub.snapshot());
-    if (url.pathname === "/thumb" && request.method === "PUT") {
-      const token = request.headers.get("x-peek-token") ?? "";
-      return new Response(await stub.putThumb(token, await request.arrayBuffer()));
-    }
     return new Response("not found", { status: 404 });
   }
 } satisfies ExportedHandler<Env>;

@@ -160,6 +160,11 @@ describe("app rooms", () => {
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, muted.fetcher);
     expect(response.status).toBe(502);
     expect(((await response.json()) as { error: string }).error).toMatch(/^The bot could not post/);
+    // The app never got the room's token, so the room must not stay behind.
+    const card = muted.calls.find((call) => call.init?.method === "POST")!;
+    const roomId = /keep\.example\/s\/([a-z0-9]+)/.exec(String(card.init!.body))![1]!;
+    const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+    expect(await runInDurableObject(room, async (_, state) => (await state.storage.list()).size)).toBe(0);
   });
 
   it("posts nothing when the app asks, even if the bot cannot post", async () => {

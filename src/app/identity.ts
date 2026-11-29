@@ -5,7 +5,8 @@
 
 const ROOMS_KEY = "peek.rooms";
 const NAME_KEY = "peek.name";
-const VIEWER_KEY = "peek.viewer";
+/** Renamed when keys stopped being shown to the room, so that none of the old ones stays in use. */
+const VIEWER_KEY = "keep.viewer";
 
 function randomString(length: number, alphabet: string): string {
   const bytes = new Uint8Array(length);

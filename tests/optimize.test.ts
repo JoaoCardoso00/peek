@@ -61,6 +61,31 @@ describe("fetchIceServers", () => {
     expect(calls[1]!.headers).toEqual({ "x-peek-token": "secret" });
   });
 
+  it("shows the viewer's pass, without which there is no relay", async () => {
+    const calls: Array<RequestInit | undefined> = [];
+    vi.stubGlobal("window", { location: { href: "https://keep.test/s/passroom" } });
+    vi.stubGlobal("fetch", async (_: unknown, init?: RequestInit) => {
+      calls.push(init);
+      return Response.json({ iceServers: [] });
+    });
+    await fetchIceServers("passroom", { session: "s1", pass: "abc" });
+    expect(calls[0]!.headers).toEqual({ "x-peek-pass": "abc" });
+  });
+
+  it("does not answer a new connection with a request made under the old pass", async () => {
+    const calls: unknown[] = [];
+    vi.stubGlobal("window", { location: { href: "https://keep.test/s/twopasses" } });
+    vi.stubGlobal("fetch", async (_: unknown, init?: RequestInit) => {
+      calls.push(init?.headers);
+      return Response.json({ iceServers: [TURN] });
+    });
+    await Promise.all([
+      fetchIceServers("twopasses", { session: "s1", pass: "old", fresh: true }),
+      fetchIceServers("twopasses", { session: "s1", pass: "new", fresh: true })
+    ]);
+    expect(calls).toEqual([{ "x-peek-pass": "old" }, { "x-peek-pass": "new" }]);
+  });
+
   it("keeps the saved credentials if a refresh fails", async () => {
     server([TURN]);
     await fetchIceServers("flaky");

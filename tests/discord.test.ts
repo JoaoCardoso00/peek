@@ -92,7 +92,7 @@ describe("Discord interactions", () => {
   });
 
   it("builds live, waiting, and ended room cards", () => {
-    const base = { hostName: "Ana", session: "s1", viewers: 0, hasThumb: false };
+    const base = { hostName: "Ana", session: "s1", viewers: 0 };
     const waiting = discordRoomMessage({ ...base, live: false, started: false }, "https://peek.example/s/abc123");
     const live = discordRoomMessage({ ...base, live: true, started: true, viewers: 2 }, "https://peek.example/s/abc123");
     const ended = discordRoomMessage({ ...base, live: false, started: true }, "https://peek.example/s/abc123");
@@ -109,7 +109,7 @@ describe("Discord interactions", () => {
   it("puts the sharer's photo beside their name and leaves the stream picture out", () => {
     const avatarUrl = "https://cdn.discordapp.com/avatars/1/abc.png?size=128";
     const card = discordRoomMessage(
-      { hostName: "Ana", session: "s1", viewers: 1, hasThumb: true, live: true, started: true, avatarUrl },
+      { hostName: "Ana", session: "s1", viewers: 1, live: true, started: true, avatarUrl },
       "https://keep.example/s/abc123"
     );
     expect(card.embeds[0]!.author).toEqual({ name: "Ana", icon_url: avatarUrl });

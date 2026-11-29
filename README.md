@@ -9,8 +9,9 @@ Share your screen with one link. Streams start from a Discord command or the Win
 - Before connecting, each viewer picks a nickname or joins as a visitor. The browser remembers the choice only if asked to.
 - While watching, the title says how the video is arriving for that person: P2P, via Cloudflare, or via another relay.
 - Viewers can zoom their own picture up to 4x: wheel or pinch to zoom, drag to move, double click or tap to reset, with `+`, `-` and `0` on the keyboard. It enlarges what arrives, so it adds no detail, and nobody else sees it. It does not apply to the iPhone's own full screen player.
+- On a phone held upright, **Girar** turns the live sideways with its controls, in full screen where the browser allows it. It goes back when the phone itself turns or the live ends.
 - The website is in Portuguese. The Discord bot's messages are in English.
-- The link carries Open Graph tags, so Discord shows "Name is sharing their screen", a live frame from the stream, and a viewer count. The `?v=` query string changes per session so Discord re-fetches the embed instead of showing a cached card.
+- The link carries Open Graph tags, so Discord shows "Name is sharing their screen", the Keep banner, and a viewer count. The `?v=` query string changes per session so Discord re-fetches the embed instead of showing a cached card.
 - Viewers connect over WebRTC straight to the sharer's browser. Signaling goes through a Cloudflare Durable Object (one per room) over WebSockets. Media never touches a server unless a TURN relay is needed.
 - Media: up to 1080p60, 8 Mbps per viewer, with tab or system audio when the browser supports it. Codec order prefers VP9 > H264 > AV1 > VP8.
 - While live, "Change source" swaps the capture (other monitor, a window, a tab) without dropping viewers, and Settings adjusts resolution (720p/1080p/source), frame rate (30/60), motion vs. text optimization, and audio on/off. Settings persist per browser.
@@ -106,9 +107,9 @@ pnpm exec wrangler secret put CF_ANALYTICS_API_TOKEN
 pnpm deploy
 ```
 
-Peek checks the previous 31 days of TURN egress before issuing a two-hour credential. At 750 GB it returns STUN only, so direct P2P still works but relayed viewers cannot join. If the analytics check fails, it also returns STUN only. The ceiling leaves 250 GB for analytics delay and credentials that were already issued. Rooms accept at most 10 viewer connections, which bounds the traffic that can continue on existing credentials. `TURN_EGRESS_LIMIT_GB` can lower the ceiling but cannot raise it above 750 GB.
+Peek checks the previous 31 days of TURN egress before issuing a two-hour credential. At 750 GB it returns STUN only, so direct P2P still works but relayed viewers cannot join. If the analytics check fails, it also returns STUN only. The ceiling leaves 250 GB for analytics delay and credentials that were already issued. Rooms accept at most 10 viewer connections at a time; that does not cap the traffic of a credential once issued, and someone who has the link can still connect as a viewer to get one. `TURN_EGRESS_LIMIT_GB` can lower the ceiling but cannot raise it above 750 GB.
 
-TURN credentials are only issued while the requested room is live. The stream remains direct P2P whenever ICE can establish a direct connection.
+TURN credentials are only issued while the requested room is live, to the streamer (who sends the room token as `x-peek-token`) and to people connected to watch (who send the pass the room gave their connection, as `x-peek-pass`). Everyone else gets STUN only. The stream remains direct P2P whenever ICE can establish a direct connection.
 
 ### Relay usage per live
 

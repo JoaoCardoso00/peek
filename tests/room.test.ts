@@ -1,19 +1,19 @@
-import { SELF, env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import type { RoomDO } from "../src/do/room";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
+import { MAX_PENDING_HOSTS, type RoomDO } from "../src/do/room";
 
 type Frame = Record<string, unknown> & { type: string };
 
 const TOKEN = "hostsecret_hostsecret_hostsecret";
 
 /** Opens a WebSocket to the test worker and gives back a tiny inbox to await frames. */
-async function open(room: string, role: "host" | "viewer", name?: string, viewerKey?: string) {
+async function open(room: string, role: "host" | "viewer", name?: string, viewerKey?: string, ip = "203.0.113.1") {
   const url = new URL("https://peek.test/ws");
   url.searchParams.set("room", room);
   url.searchParams.set("role", role);
   if (name) url.searchParams.set("name", name);
   if (role === "viewer" && viewerKey) url.searchParams.set("viewer", viewerKey);
-  const response = await SELF.fetch(url, { headers: { Upgrade: "websocket" } });
+  const response = await SELF.fetch(url, { headers: { Upgrade: "websocket", "CF-Connecting-IP": ip } });
   expect(response.status).toBe(101);
   const ws = response.webSocket!;
   ws.accept();
@@ -49,15 +49,19 @@ async function open(room: string, role: "host" | "viewer", name?: string, viewer
   return { ws, next, until, send };
 }
 
+function roomStub(room: string) {
+  const rooms = (env as unknown as { ROOMS: DurableObjectNamespace<RoomDO> }).ROOMS;
+  return rooms.get(rooms.idFromName(room));
+}
+
 /** What /share and the app do before anyone can go live. */
 async function issue(room: string) {
-  const rooms = (env as unknown as { ROOMS: DurableObjectNamespace<RoomDO> }).ROOMS;
-  expect(await rooms.get(rooms.idFromName(room)).createFromDiscord(TOKEN, "Someone")).toBe(true);
+  expect(await roomStub(room).createFromDiscord(TOKEN, "Someone")).toBe(true);
 }
 
 async function snapshot(room: string) {
   const response = await SELF.fetch(`https://peek.test/snapshot?room=${room}`);
-  return (await response.json()) as { hostName: string; live: boolean; viewers: number; hasThumb: boolean };
+  return (await response.json()) as { hostName: string; live: boolean; viewers: number };
 }
 
 describe("room signaling", () => {
@@ -141,17 +145,142 @@ describe("room signaling", () => {
     const viewerKey = "same_browser_viewer_123";
     const first = await open(room, "viewer", "Ana", viewerKey);
     const second = await open(room, "viewer", "Ana", viewerKey);
-    expect(await first.until("state")).toMatchObject({ you: viewerKey });
-    expect(await second.until("state")).toMatchObject({ you: viewerKey });
+    const you = (await first.until("state")).you as string;
+    expect(await second.until("state")).toMatchObject({ you });
     expect(await snapshot(room)).toMatchObject({ viewers: 1 });
 
     const host = await open(room, "host");
     host.send({ type: "host", token: TOKEN, name: "Host", session: "tabs" });
     const hosted = await host.until("hosted");
-    expect(hosted.viewers).toEqual([{ id: viewerKey, name: "Ana" }]);
+    expect(hosted.viewers).toEqual([{ id: you, name: "Ana" }]);
     const connections = hosted.connections as Array<{ id: string; name: string }>;
     expect(connections).toHaveLength(2);
     expect(new Set(connections.map(({ id }) => id)).size).toBe(2);
+  });
+
+  it("never tells anyone a viewer's browser key, which would let them pose as that viewer", async () => {
+    const room = "secretkey";
+    await issue(room);
+    const viewerKey = "private_browser_key_123456";
+    const ana = await open(room, "viewer", "Ana", viewerKey);
+    const state = await ana.until("state");
+    const other = await open(room, "viewer", "Bia", "another_browser_key_654321");
+    const seen = await other.until("state");
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Host", session: "keys" });
+    const hosted = await host.until("hosted");
+    expect(JSON.stringify([state, seen, hosted])).not.toContain(viewerKey);
+
+    // Posing with what is shown in the list does not rename the other person.
+    const impostor = await open(room, "viewer", undefined, state.you as string);
+    await impostor.until("state");
+    impostor.send({ type: "name", name: "Impostor" });
+    let names: string[] = [];
+    while (!names.includes("Impostor")) {
+      names = ((await other.until("viewers")).viewers as Array<{ name: string }>).map((v) => v.name).sort();
+    }
+    expect(names).toEqual(["Ana", "Bia", "Impostor"]);
+  });
+
+  it("gives relay access only to the streamer and to people connected to watch", async () => {
+    const room = "relaypass";
+    await issue(room);
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Host", session: "pass" });
+    await host.until("hosted");
+    const viewer = await open(room, "viewer", "Ana");
+    const pass = (await viewer.until("state")).pass as string;
+    expect(pass).toMatch(/^[a-z0-9]{32}$/);
+    const second = await open(room, "viewer", "Bia");
+    expect((await second.until("state")).pass).not.toBe(pass);
+
+    const stub = roomStub(room);
+    expect(await stub.relayAccess("")).toEqual({ live: true, session: "pass", relay: false });
+    expect(await stub.relayAccess("", "0".repeat(32))).toMatchObject({ relay: false });
+    expect(await stub.relayAccess("wrongtoken_wrongtoken_wrong")).toMatchObject({ relay: false });
+    expect(await stub.relayAccess("", pass)).toMatchObject({ relay: true });
+    expect(await stub.relayAccess(TOKEN)).toMatchObject({ relay: true });
+
+    // Leaving takes the pass along.
+    viewer.ws.close(1000, "bye");
+    await vi.waitFor(async () => expect(await stub.relayAccess("", pass)).toMatchObject({ relay: false }));
+  });
+
+  it("keeps only a few host connections that have not proved who they are", async () => {
+    const room = "idlehosts";
+    await issue(room);
+    const idle = [];
+    for (let index = 0; index < 12; index += 1) idle.push(await open(room, "host"));
+    const open_ = () =>
+      runInDurableObject(
+        roomStub(room),
+        (_, ctx) => ctx.getWebSockets("host").filter((ws) => ws.readyState === WebSocket.OPEN).length
+      );
+    expect(await open_()).toBe(MAX_PENDING_HOSTS);
+
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Owner", session: "s1" });
+    await host.until("hosted");
+    expect(await snapshot(room)).toMatchObject({ live: true, hostName: "Owner" });
+    // The one on the air does not count against the others, nor is it closed by newcomers.
+    for (let index = 0; index < 8; index += 1) await open(room, "host");
+    expect(await open_()).toBe(MAX_PENDING_HOSTS + 1);
+    expect(await snapshot(room)).toMatchObject({ live: true, hostName: "Owner" });
+  });
+
+  it("does not let someone opening many host connections push the streamer out", async () => {
+    const room = "hostflood";
+    await issue(room);
+    // The streamer connects, and the flood arrives before they say who they are.
+    const streamer = await open(room, "host", undefined, undefined, "198.51.100.7");
+    for (let index = 0; index < 20; index += 1) await open(room, "host", undefined, undefined, "203.0.113.66");
+    streamer.send({ type: "host", token: TOKEN, name: "Owner", session: "s1" });
+    await streamer.until("hosted");
+    expect(await snapshot(room)).toMatchObject({ live: true, hostName: "Owner" });
+  });
+
+  it("ignores what arrives on a host connection that was already closed", async () => {
+    const room = "closedhost";
+    await issue(room);
+    await open(room, "host");
+    await runInDurableObject(roomStub(room), async (instance, ctx) => {
+      const ws = ctx.getWebSockets("host")[0]!;
+      ws.close(1008, "too many");
+      await instance.webSocketMessage(ws, JSON.stringify({ type: "host", token: TOKEN, name: "H", session: "s1" }));
+    });
+    expect(await snapshot(room)).toMatchObject({ live: false });
+  });
+
+  it("does not let anyone pose as a viewer who came without a browser key", async () => {
+    const room = "nokeyroom";
+    await issue(room);
+    const ana = await open(room, "viewer", "Ana");
+    const shown = (await ana.until("state")).you as string;
+    const impostor = await open(room, "viewer", undefined, shown);
+    await impostor.until("state");
+    impostor.send({ type: "name", name: "Impostor" });
+    let names: string[] = [];
+    while (!names.includes("Impostor")) {
+      names = ((await ana.until("viewers")).viewers as Array<{ name: string }>).map((v) => v.name).sort();
+    }
+    expect(names).toEqual(["Ana", "Impostor"]);
+  });
+
+  it("discards only a room that never went live, and only for its owner", async () => {
+    const room = "discarded";
+    await issue(room);
+    const stub = roomStub(room);
+    expect(await stub.discard("wrongtoken_wrongtoken_wrong")).toBe(false);
+    expect(await stub.discard(TOKEN)).toBe(true);
+    expect(await runInDurableObject(stub, async (_, ctx) => (await ctx.storage.list()).size)).toBe(0);
+
+    await issue(room);
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "H", session: "s1" });
+    await host.until("hosted");
+    host.send({ type: "stop" });
+    await vi.waitFor(async () => expect(await snapshot(room)).toMatchObject({ live: false }));
+    expect(await stub.discard(TOKEN)).toBe(false);
   });
 
   it("caps a private room at ten viewer connections", async () => {
@@ -200,30 +329,5 @@ describe("room signaling", () => {
     const ended = await viewer.until("ended");
     expect(ended.type).toBe("ended");
     expect(await snapshot(room)).toMatchObject({ live: false, viewers: 1 });
-  });
-
-  it("stores a thumbnail only for the live owner", async () => {
-    const room = "thumbroom";
-    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-    const put = (token: string) =>
-      SELF.fetch(`https://peek.test/thumb?room=${room}`, {
-        method: "PUT",
-        headers: { "x-peek-token": token },
-        body: jpeg
-      }).then((r) => r.text());
-
-    expect(await put(TOKEN)).toBe("forbidden"); // nobody owns the room yet
-    await issue(room);
-
-    const host = await open(room, "host");
-    host.send({ type: "host", token: TOKEN, name: "H", session: "s1" });
-    await host.until("hosted");
-    expect(await put("wrongtoken_wrongtoken_wrong")).toBe("forbidden");
-    expect(await put(TOKEN)).toBe("ok");
-    expect(await snapshot(room)).toMatchObject({ hasThumb: true });
-
-    host.send({ type: "stop" });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(await put(TOKEN)).toBe("not-live");
   });
 });

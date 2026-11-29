@@ -62,7 +62,7 @@ describe("built app", () => {
     const after = await (await SELF.fetch("https://peek.test/s/embedroom")).text();
     expect(after).toContain("Joao está transmitindo a tela");
     expect(after).toContain("#da373c");
-    expect(after).toContain("https://peek.test/banner.png"); // no thumbnail uploaded yet
+    expect(after).toContain("https://peek.test/banner.png");
     ws.close(1000, "done");
   });
 
@@ -76,38 +76,48 @@ describe("built app", () => {
     ws.close(1000, "done");
   });
 
+  it("hands the relay only to the streamer and to someone connected to watch", async () => {
+    const ws = await hostRoom("relayroute", "Ana");
+    const viewer = (
+      await SELF.fetch("https://peek.test/ws?room=relayroute&role=viewer", { headers: { Upgrade: "websocket" } })
+    ).webSocket!;
+    viewer.accept();
+    const pass = await new Promise<string>((resolve) =>
+      viewer.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data)) as { type: string; pass?: string };
+        if (frame.type === "state") resolve(frame.pass!);
+      })
+    );
+    const relayed = async (headers: Record<string, string>) => {
+      const response = await SELF.fetch("https://peek.test/api/ice?room=relayroute", { headers });
+      const body = (await response.json()) as { iceServers: Array<{ urls: string | string[] }> };
+      return body.iceServers.some((server) => [server.urls].flat().some((url) => url.startsWith("turn:")));
+    };
+    expect(await relayed({})).toBe(false);
+    expect(await relayed({ "x-peek-pass": "0".repeat(32) })).toBe(false);
+    expect(await relayed({ "x-peek-token": "wrongtoken_wrongtoken_wrong" })).toBe(false);
+    expect(await relayed({ "x-peek-token": TOKEN })).toBe(true);
+    expect(await relayed({ "x-peek-pass": pass })).toBe(true);
+    viewer.close(1000, "done");
+    ws.close(1000, "done");
+  });
+
   it("returns ICE servers", async () => {
     const response = await SELF.fetch("https://peek.test/api/ice");
     const body = (await response.json()) as { iceServers: Array<{ urls: string }> };
     expect(body.iceServers[0]?.urls).toContain("stun:");
   });
 
-  it("redirects a missing thumbnail to the banner and stores an uploaded one", async () => {
-    const missing = await SELF.fetch("https://peek.test/t/thumbroom/thumb.jpg", { redirect: "manual" });
-    expect(missing.status).toBe(302);
-    expect(missing.headers.get("location")).toBe("/banner.png");
-
+  it("no longer takes or serves pictures of a live", async () => {
+    const url = "https://peek.test/t/thumbroom/thumb.jpg";
     const ws = await hostRoom("thumbroom", "H");
-    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-    const denied = await SELF.fetch("https://peek.test/t/thumbroom/thumb.jpg", {
-      method: "PUT",
-      headers: { "content-type": "image/jpeg", "x-peek-token": "wrongtoken_wrongtoken_wrong" },
-      body: jpeg
-    });
-    expect(denied.status).toBe(403);
-    const stored = await SELF.fetch("https://peek.test/t/thumbroom/thumb.jpg", {
+    const upload = await SELF.fetch(url, {
       method: "PUT",
       headers: { "content-type": "image/jpeg", "x-peek-token": TOKEN },
-      body: jpeg
+      body: new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
     });
-    expect(stored.status).toBe(204);
-
-    const served = await SELF.fetch("https://peek.test/t/thumbroom/thumb.jpg");
-    expect(served.headers.get("content-type")).toBe("image/jpeg");
-    expect(new Uint8Array(await served.arrayBuffer())).toEqual(jpeg);
-
-    const page = await (await SELF.fetch("https://peek.test/s/thumbroom")).text();
-    expect(page).toContain("https://peek.test/t/thumbroom/thumb.jpg?v=sess1");
+    expect(upload.status).toBe(404);
+    expect((await SELF.fetch(url, { redirect: "manual" })).status).toBe(404);
     ws.close(1000, "done");
   });
 
