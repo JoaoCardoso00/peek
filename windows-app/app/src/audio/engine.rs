@@ -1,7 +1,7 @@
 //! Mantém as capturas em dia com a seleção do usuário e entrega o áudio mixado.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -120,6 +120,13 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
     let mut plan = Plan::default();
     match selection.mode {
         AudioMode::Apps => {
+            if processes.is_none() && !selection.apps.is_empty() {
+                plan.blocked = Some(
+                    "Não foi possível conferir os programas abertos. O som dos apps marcados não \
+                     está sendo transmitido."
+                        .to_owned(),
+                );
+            }
             for exe in &selection.apps {
                 plan.captures.extend(
                     sessions::root_pids(processes.unwrap_or_default(), exe)
@@ -153,8 +160,8 @@ fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKin
         return Ok(CaptureKind::System);
     };
     let Some(processes) = processes else {
-        return Err("Não foi possível conferir os programas abertos. O som do computador está \
-                    desligado para não transmitir o app deixado de fora."
+        return Err("Não foi possível conferir os programas abertos. O som do computador não \
+                    está sendo transmitido, para o app deixado de fora não vazar."
             .to_owned());
     };
     let roots = sessions::root_pids(processes, exe);
@@ -166,10 +173,30 @@ fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKin
     sessions::covering_root(processes, &roots).map(CaptureKind::AllExcept).ok_or_else(|| {
         format!(
             "{} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O som do \
-             computador está desligado; feche as outras cópias para ele voltar.",
+             computador não está sendo transmitido; feche as outras cópias para ele voltar.",
             AudioApp::display_name(exe)
         )
     })
+}
+
+/// O que dizer quando uma captura não abre.
+fn failure_text(kind: CaptureKind) -> &'static str {
+    match kind {
+        CaptureKind::Microphone => "Microfone indisponível.",
+        CaptureKind::System => "Áudio do sistema indisponível.",
+        CaptureKind::AllExcept(_) => {
+            "O som do computador não está sendo transmitido: não foi possível capturá-lo \
+             deixando o app de fora."
+        }
+        CaptureKind::Process(_) => "Não foi possível capturar o áudio de um dos apps.",
+    }
+}
+
+/// O aviso que a pessoa vê, juntando o que ficou mudo de propósito e o que falhou.
+fn problem_text(blocked: Option<String>, failures: BTreeSet<&'static str>) -> Option<String> {
+    let parts: Vec<String> =
+        blocked.into_iter().chain(failures.into_iter().map(str::to_owned)).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Listar os processos é a parte cara da verificação; só os modos por app precisam.
@@ -191,6 +218,8 @@ fn manage(
     let mut captures = HashMap::<CaptureKind, Capture>::new();
     let mut applied = None;
     let mut scanned = Instant::now();
+    // Falhas já registradas: cada uma é tentada de novo a cada verificação.
+    let mut reported = HashSet::new();
     while !stop.load(Ordering::Acquire) {
         // A escolha só é copiada quando há o que refazer; a trava é solta antes disso.
         let changed = {
@@ -214,27 +243,26 @@ fn manage(
                     && (capture.device_id.is_none()
                         || capture.device_id == default_device_id(*kind))
             });
-            let mut failure = None;
+            let mut failures = BTreeSet::new();
+            reported.retain(|kind| wanted.contains(kind));
             for kind in wanted {
                 if captures.contains_key(&kind) {
                     continue;
                 }
                 match Capture::start(kind) {
                     Ok(capture) => {
+                        reported.remove(&kind);
                         captures.insert(kind, capture);
                     }
                     Err(error) => {
-                        log::warn!("não foi possível capturar {kind:?}: {error:#}");
-                        failure = Some(match kind {
-                            CaptureKind::Microphone => "Microfone indisponível.".to_owned(),
-                            CaptureKind::System => "Áudio do sistema indisponível.".to_owned(),
-                            _ => "Não foi possível capturar o áudio de um dos apps.".to_owned(),
-                        });
+                        if reported.insert(kind) {
+                            log::warn!("não foi possível capturar {kind:?}: {error:#}");
+                        }
+                        failures.insert(failure_text(kind));
                     }
                 }
             }
-            // O motivo de ficar mudo pesa mais que uma falha em outra fonte.
-            *problem.lock().unwrap_or_else(|e| e.into_inner()) = blocked.or(failure);
+            *problem.lock().unwrap_or_else(|e| e.into_inner()) = problem_text(blocked, failures);
             *sources.lock().unwrap_or_else(|e| e.into_inner()) =
                 captures.values().map(|c| c.buffer.clone()).collect();
             applied = Some(current);
@@ -281,6 +309,57 @@ mod tests {
     }
 
     #[test]
+    fn one_app_inside_another_tree_is_excluded_from_the_top() {
+        let selection = AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some("discord.exe".into()),
+            ..Default::default()
+        };
+        // O Discord reaberto por um auxiliar dele mesmo continua na mesma árvore.
+        let mut nested = processes();
+        nested.push(Process { pid: 30, parent: 31, exe: "discord.exe".into() });
+        nested.push(Process { pid: 31, parent: 20, exe: "helper.exe".into() });
+        assert_eq!(
+            plan(&selection, Some(&nested)).captures,
+            HashSet::from([CaptureKind::AllExcept(20)])
+        );
+    }
+
+    #[test]
+    fn says_why_the_marked_apps_are_silent_when_programs_cannot_be_listed() {
+        let mut selection =
+            AudioSelection { apps: ["game.exe".to_owned()].into(), ..Default::default() };
+        let silent = plan(&selection, None);
+        assert!(silent.captures.is_empty());
+        assert!(silent.blocked.unwrap().contains("não está sendo transmitido"));
+        // Sem app marcado não há som para perder.
+        selection.apps.clear();
+        assert_eq!(plan(&selection, None).blocked, None);
+    }
+
+    #[test]
+    fn every_silent_source_is_reported() {
+        let none = BTreeSet::new;
+        assert_eq!(problem_text(None, none()), None);
+        let both = BTreeSet::from([
+            failure_text(CaptureKind::Microphone),
+            failure_text(CaptureKind::Process(1)),
+        ]);
+        let text = problem_text(None, both).unwrap();
+        assert!(text.contains("Microfone indisponível."), "{text}");
+        assert!(text.contains("um dos apps"), "{text}");
+        // O motivo de ficar mudo vem primeiro, sem esconder o microfone.
+        let mic = BTreeSet::from([failure_text(CaptureKind::Microphone)]);
+        assert_eq!(
+            problem_text(Some("Motivo.".into()), mic).as_deref(),
+            Some("Motivo. Microfone indisponível.")
+        );
+        // "Tudo, menos um app" que não abre deixa o computador inteiro mudo.
+        let text = failure_text(CaptureKind::AllExcept(1));
+        assert!(text.starts_with("O som do computador não está sendo transmitido"), "{text}");
+    }
+
+    #[test]
     fn mutes_the_computer_when_the_excluded_app_cannot_be_left_out() {
         let selection = AudioSelection {
             mode: AudioMode::SystemExcept,
@@ -299,6 +378,12 @@ mod tests {
         }
         let reason = plan(&selection, Some(&twice)).blocked.unwrap();
         assert!(reason.starts_with("Discord está aberto mais de uma vez"), "{reason}");
+        // "Desligado" parecia falar dos alto-falantes; e o aviso do Windows corta em 255.
+        for list in [Some(twice.as_slice()), None] {
+            let reason = plan(&selection, list).blocked.unwrap();
+            assert!(reason.contains("não está sendo transmitido"), "{reason}");
+            assert!(reason.chars().count() + 30 < 255, "{reason}");
+        }
         assert_eq!(plan(&selection, Some(&processes())).blocked, None);
     }
 

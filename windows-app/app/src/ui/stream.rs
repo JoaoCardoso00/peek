@@ -282,7 +282,8 @@ impl KeepApp {
             if !per_app {
                 ui.colored_label(
                     YELLOW,
-                    "Este Windows não separa o som por app. Atualize o Windows para usar essa opção.",
+                    "Não foi possível separar o som por app neste Windows. Se continuar assim, \
+                     atualize o Windows ou escolha “Todo o som do computador”.",
                 );
             }
 

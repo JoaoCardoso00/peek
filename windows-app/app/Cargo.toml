@@ -1,6 +1,6 @@
 [package]
 name = "keep"
-version = "0.2.3"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,7 +13,8 @@ base64 = "0.22"
 flate2 = "1"
 ed25519-dalek = "2"
 bytes = "1"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+# "clipboard": sem ele, o texto copiado fica só dentro do Keep.
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = { version = "0.4", features = ["std"] }

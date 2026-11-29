@@ -24,7 +24,7 @@ use eframe::egui;
 use keep::{
     account::{self, Account},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::{AudioMode, Config, SavedSource},
+    config::{Config, SavedSource},
     hotkey::Hotkey,
     lives,
     presence::{Activity, Presence},
@@ -41,6 +41,8 @@ use keep::{
 const APPS_REFRESH: Duration = Duration::from_secs(2);
 /// De quanto em quanto tempo a lista de programas confere se está sendo vista.
 const APPS_WATCH: Duration = Duration::from_millis(250);
+/// Quantas vezes perguntar se o Windows separa o som por app.
+const SUPPORT_ATTEMPTS: u32 = 5;
 /// A consulta de atualização espera o app terminar de abrir.
 const UPDATE_DELAY: Duration = Duration::from_secs(10);
 /// Intervalos entre redesenhos durante a transmissão: com a janela em uso, atrás de
@@ -167,6 +169,8 @@ pub struct KeepApp {
     attentive: bool,
     /// Último aviso sobre a imagem já mostrado.
     notice: Option<&'static str>,
+    /// Último problema de som já mostrado.
+    audio_notice: Option<String>,
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
     usage_busy: bool,
@@ -241,6 +245,7 @@ impl KeepApp {
             was_minimized: false,
             attentive: true,
             notice: None,
+            audio_notice: None,
             usage: None,
             usage_busy: false,
             report: None,
@@ -274,7 +279,7 @@ impl KeepApp {
     fn start_background(&self) {
         let wanted = self.apps_wanted.clone();
         self.mailbox.spawn("audio-apps", move |mailbox| {
-            let mut supported = None;
+            let mut support = SupportProbe::default();
             let mut next = Instant::now();
             loop {
                 std::thread::sleep(APPS_WATCH);
@@ -283,15 +288,13 @@ impl KeepApp {
                     next = Instant::now();
                     continue;
                 }
-                if supported.is_none() {
-                    let found = process_loopback_supported();
-                    supported = Some(found);
-                    mailbox.post(Event::PerAppSupport(found));
-                }
                 if Instant::now() < next {
                     continue;
                 }
                 next = Instant::now() + APPS_REFRESH;
+                if let Some(found) = support.check(process_loopback_supported) {
+                    mailbox.post(Event::PerAppSupport(found));
+                }
                 match sessions::audio_apps() {
                     Ok(apps) => {
                         if !mailbox.post(Event::Apps(apps)) {
@@ -476,15 +479,16 @@ impl KeepApp {
 
     /// Mantém o menu, o atalho e os avisos de acordo com a situação.
     fn sync_tray(&mut self) {
-        let notice = match &self.stream {
-            Stream::Live(session) => session.video_notice(),
-            _ => None,
+        let (video, audio) = match &self.stream {
+            Stream::Live(session) => (session.video_notice(), session.audio_problem()),
+            _ => (None, None),
         };
-        if notice != self.notice {
-            self.notice = notice;
-            if let Some(notice) = notice {
-                self.notify(notice);
-            }
+        if let Some(notice) = newly_shown(&mut self.notice, video) {
+            self.notify(notice);
+        }
+        // Por último: se os dois mudarem juntos, o aviso que fica é o do som.
+        if let Some(problem) = newly_shown(&mut self.audio_notice, audio) {
+            self.notify(&problem);
         }
         let state = match &self.stream {
             Stream::Live(_) => tray::State::Live,
@@ -666,13 +670,7 @@ impl KeepApp {
     fn receive(&mut self, context: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::PerAppSupport(supported) => {
-                    self.per_app = supported;
-                    let mode = self.config.audio.mode;
-                    if !supported && matches!(mode, AudioMode::Apps | AudioMode::SystemExcept) {
-                        self.config.audio.mode = AudioMode::System;
-                    }
-                }
+                Event::PerAppSupport(supported) => self.per_app = supported,
                 Event::Apps(apps) => {
                     self.apps = apps;
                     // A janela lembrada (como a de um jogo) pode ter acabado de abrir.
@@ -955,6 +953,40 @@ impl eframe::App for KeepApp {
     }
 }
 
+/// Se o Windows separa o som por app. Um "não" pode ser uma falha passageira, então a
+/// pergunta é refeita algumas vezes, e o modo escolhido pela pessoa nunca é trocado:
+/// capturar tudo no lugar dele transmitiria o que ela quis deixar fora.
+#[derive(Default)]
+struct SupportProbe {
+    answer: Option<bool>,
+    asked: u32,
+}
+
+impl SupportProbe {
+    /// A resposta, quando ela muda.
+    fn check(&mut self, probe: impl FnOnce() -> bool) -> Option<bool> {
+        if self.answer == Some(true) || self.asked >= SUPPORT_ATTEMPTS {
+            return None;
+        }
+        self.asked += 1;
+        let found = Some(probe());
+        if found == self.answer {
+            return None;
+        }
+        self.answer = found;
+        found
+    }
+}
+
+/// O aviso, só na vez em que ele aparece ou muda.
+fn newly_shown<T: Clone + PartialEq>(shown: &mut Option<T>, now: Option<T>) -> Option<T> {
+    if *shown == now {
+        return None;
+    }
+    shown.clone_from(&now);
+    now
+}
+
 /// Licenças das bibliotecas usadas, comprimidas na compilação.
 const LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/licenses.txt.gz"));
 
@@ -1006,6 +1038,51 @@ fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+
+    use super::{SupportProbe, newly_shown};
+
+    #[test]
+    fn the_interface_library_is_built_with_the_system_clipboard() {
+        // Sem o recurso, "Copiar link" diz que copiou e o texto não sai do Keep.
+        let manifest = include_str!("../../Cargo.toml");
+        let eframe = manifest.lines().find(|line| line.starts_with("eframe =")).unwrap();
+        assert!(eframe.contains("\"clipboard\""), "{eframe}");
+    }
+
+    #[test]
+    fn a_failed_support_check_is_tried_again() {
+        let mut probe = SupportProbe::default();
+        assert_eq!(probe.check(|| false), Some(false));
+        // Sem mudança, não há o que avisar.
+        assert_eq!(probe.check(|| false), None);
+        assert_eq!(probe.check(|| true), Some(true));
+        // Depois de dar certo, não pergunta mais.
+        assert_eq!(probe.check(|| panic!("perguntou de novo")), None);
+    }
+
+    #[test]
+    fn a_windows_without_support_is_not_asked_forever() {
+        let mut probe = SupportProbe::default();
+        let mut asked = 0;
+        for _ in 0..100 {
+            probe.check(|| {
+                asked += 1;
+                false
+            });
+        }
+        // Cada tentativa fica no registro, que tem tamanho limitado.
+        assert_eq!(asked, 5);
+    }
+
+    #[test]
+    fn a_notice_is_shown_once_each_time_it_appears() {
+        let mut shown = None;
+        assert_eq!(newly_shown(&mut shown, Some("mudo")), Some("mudo"));
+        assert_eq!(newly_shown(&mut shown, Some("mudo")), None);
+        assert_eq!(newly_shown(&mut shown, Some("outro")), Some("outro"));
+        assert_eq!(newly_shown(&mut shown, None), None);
+        assert_eq!(newly_shown(&mut shown, Some("outro")), Some("outro"));
+    }
 
     #[test]
     fn embedded_licenses_unpack() {

@@ -27,12 +27,13 @@ use super::{
 };
 use crate::{com::ComGuard, config::Resolution};
 
-/// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 /// Quanto a captura e o encoder podem levar para ficar prontos.
 const START_LIMIT: Duration = Duration::from_secs(20);
+/// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 /// Falhas seguidas antes de desistir do encoder da placa.
 const FAILURE_LIMIT: u32 = 3;
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
 const SOFTWARE_BOUNDS: (u32, u32) = (1280, 720);
 const SOFTWARE_FPS: u32 = 30;
 /// Depois da última mudança, continua codificando para a imagem ganhar nitidez.
@@ -375,8 +376,8 @@ fn run(
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
     let mut source = *lock(&control.source);
-    let mut software = false;
-    let mut stage = Stage::new(&gpu, source, settings, software, bitrate, control)?;
+    let mut recovery = Recovery::default();
+    let mut stage = Stage::new(&gpu, source, settings, recovery.software, bitrate, control)?;
     if ready.send(Ok(())).is_err() {
         // Ninguém ficou esperando: não há para quem enviar vídeo.
         return Ok(());
@@ -386,7 +387,6 @@ fn run(
     let mut next = started;
     let mut keyframes = KeyframeGate::default();
     let mut checked = started;
-    let mut failures = 0;
     let mut resized = Settled::default();
 
     while !stop.load(Ordering::Acquire) {
@@ -406,7 +406,7 @@ fn run(
         if wanted != source || stretch != settings.stretch {
             source = wanted;
             settings.stretch = stretch;
-            match Stage::new(&gpu, source, settings, software, bitrate, control) {
+            match Stage::new(&gpu, source, settings, recovery.software, bitrate, control) {
                 Ok(new) => stage = new,
                 Err(error) => {
                     log::warn!("troca de fonte ou formato falhou: {error:#}");
@@ -418,7 +418,7 @@ fn run(
             && resized.check(Instant::now(), stage.grabber.size())
             && stage.can_grow()
         {
-            match Stage::new(&gpu, stage.source, settings, software, bitrate, control) {
+            match Stage::new(&gpu, stage.source, settings, recovery.software, bitrate, control) {
                 Ok(new) => stage = new,
                 Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
             }
@@ -440,7 +440,7 @@ fn run(
         match stage.step(started.elapsed(), &mut keyframes, &control.keyframe_wanted) {
             Ok(packets) => {
                 for packet in packets {
-                    failures = 0;
+                    recovery.succeeded();
                     lock(&control.status).frames += 1;
                     let frame = VideoFrame {
                         data: packet.data,
@@ -453,19 +453,12 @@ fn run(
                 }
             }
             Err(error) => {
-                failures += 1;
-                log::warn!("falha ao codificar ({failures}): {error:#}");
-                if failures >= FAILURE_LIMIT {
-                    if software {
-                        return Err(error);
-                    }
-                    log::warn!("trocando para o encoder por software");
-                    software = true;
-                    failures = 0;
-                    stage = Stage::new(&gpu, stage.source, settings, software, bitrate, control)?;
-                } else {
-                    // Recomeça o encoder: erros de driver costumam ser passageiros.
-                    stage = Stage::new(&gpu, stage.source, settings, software, bitrate, control)?;
+                let reopened = recovery.retry(&mut stage, error, |stage, software| {
+                    Stage::new(&gpu, stage.source, settings, software, bitrate, control)
+                })?;
+                if !reopened {
+                    // Um respiro para o driver antes da próxima tentativa.
+                    std::thread::sleep(RETRY_PAUSE);
                 }
             }
         }
@@ -473,9 +466,146 @@ fn run(
     Ok(())
 }
 
+/// As falhas seguidas do encoder e o que fazer depois de cada uma.
+#[derive(Default)]
+struct Recovery {
+    failures: u32,
+    /// O encoder da placa desistiu: o vídeo passou para o processador.
+    software: bool,
+}
+
+impl Recovery {
+    fn succeeded(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Recomeça a etapa depois de uma falha: erros de driver costumam ser passageiros. Se
+    /// ela não reabrir (`false`), a anterior segue valendo e a próxima falha conta. Só
+    /// desiste quando o encoder por software também esgota as tentativas, ou quando a
+    /// troca para ele não abre nenhuma vez.
+    fn retry<S>(
+        &mut self,
+        stage: &mut S,
+        error: anyhow::Error,
+        open: impl FnOnce(&S, bool) -> Result<S>,
+    ) -> Result<bool> {
+        self.failures += 1;
+        log::warn!("falha ao codificar ({}): {error:#}", self.failures);
+        // Em software, um limite de falhas; antes disso, um para a placa e um para a troca.
+        let limit = if self.software { FAILURE_LIMIT } else { 2 * FAILURE_LIMIT };
+        if self.failures >= limit {
+            return Err(error);
+        }
+        let software = self.software || self.failures >= FAILURE_LIMIT;
+        match open(stage, software) {
+            Ok(new) => {
+                *stage = new;
+                // Só conta como trocado quando a etapa por software abre de fato.
+                if software && !self.software {
+                    log::warn!("trocando para o encoder por software");
+                    self.software = true;
+                    self.failures = 0;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                log::warn!("o vídeo não reabriu: {error:#}");
+                Ok(false)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_that_cannot_reopen_does_not_end_the_video() {
+        let mut recovery = Recovery::default();
+        let mut stage = 1;
+        let reopened = recovery.retry(&mut stage, anyhow!("encode"), |_, _| Err(anyhow!("driver")));
+        assert!(!reopened.unwrap());
+        assert_eq!(stage, 1, "a etapa anterior continua");
+        let reopened = recovery.retry(&mut stage, anyhow!("encode"), |_, software| {
+            assert!(!software);
+            Ok(2)
+        });
+        assert!(reopened.unwrap());
+        assert_eq!(stage, 2);
+    }
+
+    #[test]
+    fn the_video_gives_up_only_after_the_software_encoder_fails_too() {
+        let mut recovery = Recovery::default();
+        let mut stage = 0;
+        let mut asked = Vec::new();
+        let given_up = loop {
+            let result = recovery.retry(&mut stage, anyhow!("encode"), |_, software| {
+                asked.push(software);
+                Err(anyhow!("driver"))
+            });
+            if let Err(error) = result {
+                break error;
+            }
+        };
+        // Três tentativas na placa e três no processador, mesmo sem reabrir nenhuma vez.
+        assert_eq!(asked, [false, false, true, true, true]);
+        assert_eq!(given_up.to_string(), "encode");
+    }
+
+    #[test]
+    fn the_software_encoder_gets_all_its_attempts_once_it_opens() {
+        let mut recovery = Recovery::default();
+        let mut stage = 0;
+        let mut attempt = 0;
+        // Só abre por software na segunda tentativa de trocar.
+        let mut open = |_: &i32, software: bool| {
+            attempt += 1;
+            if attempt == 3 { Err(anyhow!("driver")) } else { Ok(i32::from(software)) }
+        };
+        for _ in 0..4 {
+            recovery.retry(&mut stage, anyhow!("encode"), &mut open).unwrap();
+        }
+        assert!(recovery.software);
+        // Já em software: mais duas falhas são toleradas, a terceira encerra.
+        for _ in 0..2 {
+            recovery.retry(&mut stage, anyhow!("encode"), &mut open).unwrap();
+        }
+        assert!(recovery.retry(&mut stage, anyhow!("encode"), &mut open).is_err());
+    }
+
+    #[test]
+    fn a_card_that_recovers_is_not_swapped_for_the_processor() {
+        let mut recovery = Recovery::default();
+        let mut stage = 0;
+        for _ in 0..3 {
+            let failed = |_: &i32, _| Err(anyhow!("driver"));
+            recovery.retry(&mut stage, anyhow!("encode"), failed).unwrap();
+        }
+        // A troca não abriu e a placa voltou a codificar: o vídeo continua nela.
+        recovery.succeeded();
+        assert!(!recovery.software);
+        recovery
+            .retry(&mut stage, anyhow!("encode"), |_, software| {
+                assert!(!software);
+                Ok(1)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_goes_through_clears_the_failures() {
+        let mut recovery = Recovery::default();
+        let mut stage = 0;
+        for _ in 0..10 {
+            recovery
+                .retry(&mut stage, anyhow!("encode"), |_, software| Ok(i32::from(software)))
+                .unwrap();
+            recovery.succeeded();
+        }
+        assert_eq!(stage, 0, "falhas espaçadas não trocam de encoder");
+    }
 
     #[test]
     fn a_video_that_starts_too_late_is_told_to_stop() {

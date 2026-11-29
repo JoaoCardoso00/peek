@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use windows::{
     Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
         Media::Audio::{
             AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
             IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
@@ -51,24 +51,39 @@ impl AudioApp {
 }
 
 pub fn processes() -> Result<Vec<Process>> {
-    let mut list = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
-        let mut entry =
-            PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            list.push(Process {
-                pid: entry.th32ProcessID,
-                parent: entry.th32ParentProcessID,
-                exe: String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase(),
-            });
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
+        let list = walk(|first, entry| {
+            if first { Process32FirstW(snapshot, entry) } else { Process32NextW(snapshot, entry) }
+        });
         let _ = CloseHandle(snapshot);
+        list
     }
-    Ok(list)
+}
+
+/// Percorre a listagem do Windows; `step` recebe `true` no primeiro passo.
+fn walk(
+    mut step: impl FnMut(bool, &mut PROCESSENTRY32W) -> windows::core::Result<()>,
+) -> Result<Vec<Process>> {
+    let mut list = Vec::new();
+    let mut entry =
+        PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // Sempre há processos, então até o primeiro passo precisa dar certo.
+    step(true, &mut entry)?;
+    loop {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        list.push(Process {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            exe: String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase(),
+        });
+        match step(false, &mut entry) {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(list),
+            // Pela metade, um app aberto pareceria fechado.
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Processos "raiz" de um programa: capturar a árvore deles pega também os filhos,
@@ -218,6 +233,29 @@ mod tests {
         // Num ciclo não dá para saber quem contém quem.
         let cycle = [p(5, 6, "a.exe"), p(6, 5, "a.exe")];
         assert_eq!(covering_root(&cycle, &[5, 6]), None);
+    }
+
+    #[test]
+    fn the_real_listing_ends_cleanly() {
+        let list = processes().unwrap();
+        assert!(list.iter().any(|process| process.pid == std::process::id()));
+    }
+
+    #[test]
+    fn a_listing_cut_short_is_an_error() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES};
+        let end = || Err(windows::core::Error::from(ERROR_NO_MORE_FILES.to_hresult()));
+        let denied = || Err(windows::core::Error::from(ERROR_ACCESS_DENIED.to_hresult()));
+        let run = |steps: Vec<windows::core::Result<()>>| {
+            let mut steps = steps.into_iter();
+            walk(move |_, _| steps.next().expect("passo além do fim"))
+        };
+        assert_eq!(run(vec![Ok(()), Ok(()), end()]).unwrap().len(), 2);
+        // Uma lista pela metade faria um app aberto parecer fechado.
+        assert!(run(vec![Ok(()), denied()]).is_err());
+        assert!(run(vec![denied()]).is_err());
+        // Sempre há processos: uma listagem vazia também é falha.
+        assert!(run(vec![end()]).is_err());
     }
 
     #[test]

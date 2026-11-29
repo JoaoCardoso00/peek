@@ -154,6 +154,11 @@ impl Session {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).video.notice
     }
 
+    /// Só o problema do som, pelo mesmo motivo.
+    pub fn audio_problem(&self) -> Option<String> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).audio_problem.clone()
+    }
+
     /// Liga ou desliga a imagem esticada sem derrubar ninguém.
     pub fn set_stretch(&self, stretch: bool) {
         self.video.set_stretch(stretch);

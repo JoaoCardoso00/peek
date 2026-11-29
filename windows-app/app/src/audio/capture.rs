@@ -63,8 +63,12 @@ impl Capture {
         let thread = {
             let (buffer, stop, alive) = (buffer.clone(), stop.clone(), alive.clone());
             std::thread::Builder::new().name(format!("audio-{kind:?}")).spawn(move || {
-                if let Err(error) = run(kind, &buffer, &stop, &ready_tx) {
-                    log::warn!("captura {kind:?} encerrada: {error:#}");
+                let mut started = false;
+                if let Err(error) = run(kind, &buffer, &stop, &ready_tx, &mut started) {
+                    // Uma falha ao abrir é registrada por quem pediu a captura.
+                    if started {
+                        log::warn!("captura {kind:?} encerrada: {error:#}");
+                    }
                     let _ = ready_tx.send(Err(error));
                 }
                 alive.store(false, Ordering::Release);
@@ -94,7 +98,9 @@ impl Drop for Capture {
 
 /// `false` em versões do Windows sem captura por processo.
 pub fn process_loopback_supported() -> bool {
-    Capture::start(CaptureKind::Process(std::process::id())).is_ok()
+    Capture::start(CaptureKind::Process(std::process::id()))
+        .inspect_err(|error| log::warn!("sem captura por programa: {error:#}"))
+        .is_ok()
 }
 
 /// Identificador da saída ou entrada padrão no momento.
@@ -137,6 +143,7 @@ fn run(
     buffer: &SourceBuffer,
     stop: &AtomicBool,
     ready: &mpsc::Sender<Result<Option<String>>>,
+    started: &mut bool,
 ) -> Result<()> {
     let _com = ComGuard::new()?;
     unsafe {
@@ -183,6 +190,7 @@ fn run(
         client.SetEventHandle(event.0)?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
+        *started = true;
         let _ = ready.send(Ok(id));
 
         let mut samples = Vec::<f32>::new();

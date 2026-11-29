@@ -57,6 +57,26 @@ use crate::{
 };
 
 const ICE_REUSE: Duration = Duration::from_secs(30 * 60);
+/// Quanto vale uma resposta sem relay: o bastante para quem entra junto não esperar um
+/// por um, e pouco, porque o relay pode voltar logo.
+const ICE_RETRY: Duration = Duration::from_secs(10);
+
+/// A última lista de servidores ICE.
+#[derive(Default)]
+struct IceCache(Option<(Instant, Vec<RTCIceServer>)>);
+
+impl IceCache {
+    fn get(&self, now: Instant) -> Option<Vec<RTCIceServer>> {
+        let (at, servers) = self.0.as_ref()?;
+        let relay = servers.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:")));
+        let lifetime = if relay { ICE_REUSE } else { ICE_RETRY };
+        (now.saturating_duration_since(*at) < lifetime).then(|| servers.clone())
+    }
+
+    fn put(&mut self, now: Instant, servers: Vec<RTCIceServer>) {
+        self.0 = Some((now, servers));
+    }
+}
 /// Um navegador anuncia poucos relays; o limite só evita acumular sem fim.
 const MAX_RELAYS: usize = 32;
 /// Relatórios mais antigos que isso não contam.
@@ -158,7 +178,7 @@ pub struct Host {
     generations: AtomicU64,
     /// Relógio RTP do último quadro de vídeo enviado.
     video_clock: Mutex<Option<u64>>,
-    ice: tokio::sync::Mutex<Option<(Instant, Vec<RTCIceServer>)>>,
+    ice: tokio::sync::Mutex<IceCache>,
     /// Ligado quando alguém precisa de um quadro completo.
     pub keyframe_wanted: Arc<AtomicBool>,
 }
@@ -214,7 +234,7 @@ impl Host {
             peers: Mutex::default(),
             generations: AtomicU64::new(0),
             video_clock: Mutex::new(None),
-            ice: tokio::sync::Mutex::new(None),
+            ice: Default::default(),
             keyframe_wanted,
         }))
     }
@@ -492,24 +512,16 @@ impl Host {
     }
 
     async fn ice_servers(&self) -> Vec<RTCIceServer> {
+        // Travada durante a consulta: quem chega junto espera a mesma resposta.
         let mut cache = self.ice.lock().await;
-        if let Some((at, servers)) = cache.as_ref()
-            && at.elapsed() < ICE_REUSE
-        {
-            return servers.clone();
+        if let Some(servers) = cache.get(Instant::now()) {
+            return servers;
         }
         let (server, room) = (self.server.clone(), self.room_id.clone());
         let token = self.room_token.clone();
         let fetched = tokio::task::spawn_blocking(move || server.ice_servers(&room, &token)).await;
-        match fetched {
-            Ok(Ok(list)) => {
-                let servers = usable_ice_servers(list);
-                // Respostas só com STUN não são guardadas: a sala pode ainda não estar ao vivo.
-                let has_turn =
-                    servers.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:")));
-                *cache = has_turn.then(|| (Instant::now(), servers.clone()));
-                servers
-            }
+        let servers = match fetched {
+            Ok(Ok(list)) => usable_ice_servers(list),
             other => {
                 log::warn!("sem lista de servidores ICE: {other:?}");
                 vec![RTCIceServer {
@@ -517,7 +529,9 @@ impl Host {
                     ..Default::default()
                 }]
             }
-        }
+        };
+        cache.put(Instant::now(), servers.clone());
+        servers
     }
 }
 
@@ -644,6 +658,25 @@ fn h264_capability() -> RTCRtpCodecCapability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_without_a_relay_is_reused_only_briefly() {
+        let server =
+            |url: &str| vec![RTCIceServer { urls: vec![url.to_owned()], ..Default::default() }];
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut cache = IceCache::default();
+        assert!(cache.get(start).is_none());
+
+        cache.put(start, server("stun:stun.example:3478"));
+        // Quem entra logo em seguida não espera outra consulta.
+        assert!(cache.get(after(9)).is_some());
+        assert!(cache.get(after(10)).is_none());
+
+        cache.put(start, server("turn:relay.example:3478"));
+        assert!(cache.get(after(29 * 60)).is_some());
+        assert!(cache.get(after(30 * 60)).is_none());
+    }
     use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
 
     type Route = (RTCIceCandidatePair, HashSet<SocketAddr>);

@@ -26,7 +26,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
 
 **Áudio**
-- Só os programas marcados, tudo menos um, o computador inteiro ou nenhum. Em "tudo menos um", se o app deixado de fora estiver aberto em cópias separadas, o som do computador é desligado para ele não vazar.
+- Só os programas marcados, tudo menos um, o computador inteiro ou nenhum. Em "tudo menos um", se não der para deixar o app inteiro de fora (por exemplo, aberto em cópias separadas), o som do computador deixa de ser transmitido e o Keep avisa. Os programas são conferidos a cada 1,5 segundo, então um app aberto durante a transmissão ainda pode ser ouvido por um instante.
 - Microfone opcional e volume da transmissão de 0 a 300%, sem mudar o som que você ouve.
 
 **Durante o jogo**
