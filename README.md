@@ -73,9 +73,9 @@ Discord sends a signed ping to verify the endpoint. Run `/share` in an allowed s
 
 ### Windows app
 
-The Windows app, in [`windows-app/`](windows-app/README.md), signs the streamer in with Discord, creates a room, and the bot posts its card in the `DISCORD_ANNOUNCE_CHANNEL_ID` text channel (set in `wrangler.jsonc`), unless the streamer turns the announcement off. The streamer still has to be in a voice channel. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
+The Windows app, in [`windows-app/`](windows-app/README.md), signs the streamer in with Discord, creates a room, and the bot posts its card in the `DISCORD_ANNOUNCE_CHANNEL_ID` text channel (set in `wrangler.jsonc`), unless the streamer turns the announcement off. The streamer has to be a member of one of the servers in `DISCORD_GUILD_IDS`; being in a voice channel is not required. Members who have not accepted the server rules yet, or who are in a timeout, cannot stream. Their nickname and photo are the ones from the first of those servers they belong to. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
 
-The app shows who is live (`GET /api/app/lives`, a WebSocket) to signed-in members of the servers in `DISCORD_GUILD_IDS`; each person only sees streams from servers they belong to. Rooms from `/share` are listed too; app users can opt out. A single `DirectoryDO` keeps the list, added by the `v2` migration. The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
+The app shows who is live (`GET /api/app/lives`, a WebSocket) to signed-in members of the servers in `DISCORD_GUILD_IDS`; each person only sees streams from servers they belong to. Rooms from `/share` are listed too; app users can opt out. A single `DirectoryDO` keeps the list, added by the `v2` migration. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
 
 1. In the Developer Portal, open OAuth2, add the redirect `http://127.0.0.1:53682/callback`, and copy the client secret.
 2. Give the bot View Channel, Send Messages, and Embed Links in the announcement channel.

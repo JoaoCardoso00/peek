@@ -3,7 +3,7 @@
  *
  * GET  /api/app/oauth  public settings the app needs to start the Discord login
  * POST /api/app/oauth  trades a login code (or refresh token) for tokens; the client secret stays here
- * POST /api/app/rooms  creates a room for someone in a call and posts its card in the announcement channel;
+ * POST /api/app/rooms  creates a room for a member of an allowed server and posts its card in the announcement channel;
  *                      { "listed": false } keeps it out of the live list, { "announce": false } posts nothing
  * GET  /api/app/lives  WebSocket with who is live in the servers the person belongs to
  * GET  /api/app/usage  how much of the Cloudflare TURN allowance was used, for anyone signed in to the app
@@ -150,23 +150,17 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
   const user = await identify(accessToken, clientId, fetcher);
   if (!user) return fail(401, "Sign in with Discord again.");
 
-  const callGuildId = await findCallGuild(guildIds, user.id, botToken, fetcher);
-  if (!callGuildId) {
-    // Say which of the two is missing: being in the server, or being in a call.
-    for (const guildId of guildIds) {
-      if (await guildMember(guildId, user.id, botToken, fetcher)) {
-        return fail(409, "Join a voice channel and try again.");
-      }
-    }
-    return fail(403, "You are not a member of an allowed server.");
+  const membership = await findMembership(guildIds, user.id, botToken, fetcher);
+  if (membership === "held") {
+    return fail(403, "You cannot stream yet: accept the server rules or wait for your timeout to end.");
   }
-  const member = await guildMember(callGuildId, user.id, botToken, fetcher);
-  if (!member) return fail(403, "You are not a member of an allowed server.");
+  if (!membership) return fail(403, "You are not a member of an allowed server.");
+  const { guildId, member } = membership;
 
   const hostName = safeName(member.nick ?? user.global_name ?? user.username, "Someone");
-  const avatarUrl = discordAvatarUrl({ guild_id: callGuildId, member: { avatar: member.avatar, user } });
+  const avatarUrl = discordAvatarUrl({ guild_id: guildId, member: { avatar: member.avatar, user } });
   const { listed, announce } = await roomOptions(request);
-  const owner = { guildId: callGuildId, hostId: user.id };
+  const owner = { guildId, hostId: user.id };
   const created = await createRoom(request, bindings, hostName, avatarUrl, owner, listed);
   if (!created) return fail(500, "Could not create the room. Try again.");
 
@@ -277,38 +271,44 @@ function bearer(request: Request): string | undefined {
   return /^Bearer ([A-Za-z0-9._-]{1,512})$/.exec(request.headers.get("authorization") ?? "")?.[1];
 }
 
-/** The allowed server where the person is in a call right now. */
-async function findCallGuild(
-  guildIds: string[],
-  userId: string,
-  botToken: string,
-  fetcher: Fetcher
-): Promise<string | null> {
+/**
+ * The first allowed server where the person is free to act, and how they appear there.
+ * "held": a member of one, but still behind its rules screen or in a timeout.
+ */
+async function findMembership(guildIds: string[], userId: string, botToken: string, fetcher: Fetcher) {
+  let held = false;
   for (const guildId of guildIds) {
-    const response = await fetcher(`${DISCORD_API}/guilds/${guildId}/voice-states/${userId}`, {
-      headers: discordHeaders(botToken)
-    });
-    // 404: not in a call there. 403: the bot is not in that server.
-    if (response.status === 404 || response.status === 403) continue;
-    if (!response.ok) throw new Error(`Discord voice lookup failed with ${response.status}`);
-    const state = (await response.json()) as { channel_id?: string | null };
-    if (state.channel_id && /^\d+$/.test(state.channel_id)) return guildId;
+    const member = await guildMember(guildId, userId, botToken, fetcher);
+    if (!member) continue;
+    const timedOut = Date.parse(member.communication_disabled_until ?? "") > Date.now();
+    if (!member.pending && !timedOut) return { guildId, member };
+    held = true;
   }
-  return null;
+  return held ? ("held" as const) : null;
 }
 
+interface GuildMember {
+  nick?: string | null;
+  avatar?: string | null;
+  /** Has not yet accepted the server's rules. */
+  pending?: boolean;
+  /** In the future while in a timeout. */
+  communication_disabled_until?: string | null;
+}
+
+/** Null when not a member (404) or the bot is not in that server (403). */
 async function guildMember(
   guildId: string,
   userId: string,
   botToken: string,
   fetcher: Fetcher
-): Promise<{ nick?: string | null; avatar?: string | null } | null> {
+): Promise<GuildMember | null> {
   const response = await fetcher(`${DISCORD_API}/guilds/${guildId}/members/${userId}`, {
     headers: discordHeaders(botToken)
   });
   if (response.status === 404 || response.status === 403) return null;
   if (!response.ok) throw new Error(`Discord member lookup failed with ${response.status}`);
-  return (await response.json()) as { nick?: string | null; avatar?: string | null };
+  return (await response.json()) as GuildMember;
 }
 function reply(value: unknown, status = 200): Response {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });

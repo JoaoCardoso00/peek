@@ -3,8 +3,7 @@ import { describe, expect, it } from "vitest";
 import { APP_REDIRECT_URI, handleAppRequest, type AppBindings } from "../src/lib/app";
 
 const APP_ID = "111";
-/** The call the person is in, and the channel where streams are announced. */
-const CALL = "555";
+/** The channel where streams are announced. */
 const CHANNEL = "777";
 
 const bindings: AppBindings = {
@@ -38,8 +37,7 @@ const me: [number, unknown] = [200, { application: { id: APP_ID }, user: { id: "
 
 const goodRoutes: Record<string, [number, unknown]> = {
   "GET /oauth2/@me": me,
-  // Not in a call in the first server (the default 404), in one in the second.
-  "GET /guilds/999/voice-states/42": [200, { channel_id: CALL }],
+  // Not in the first server (the default 404), a member of the second.
   "GET /guilds/999/members/42": [200, { nick: "Aninha", avatar: null }],
   [`POST /channels/${CHANNEL}/messages`]: [200, { id: "7" }]
 };
@@ -102,7 +100,25 @@ describe("app login", () => {
 });
 
 describe("app rooms", () => {
-  it("creates a room and posts its card in the announcement channel, not in the call", async () => {
+  it("lets a member stream without being in a voice channel, under their name in that server", async () => {
+    // Discord would answer 404 for the voice state; nothing asks for it.
+    const { calls, fetcher } = discord({
+      ...goodRoutes,
+      "GET /guilds/999/members/42": [200, { nick: "Aninha", avatar: "serverface" }]
+    });
+    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, fetcher);
+    expect(response.status).toBe(200);
+    expect(calls.some((call) => call.url.includes("voice-states"))).toBe(false);
+    const { roomId, hostName, avatarUrl } = (await response.json()) as Record<string, string> & { roomId: string };
+    expect(hostName).toBe("Aninha");
+    expect(avatarUrl).toContain("/guilds/999/users/42/avatars/serverface");
+    const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+    expect(
+      await runInDurableObject(room, (_, state) => state.storage.get<{ listing?: unknown }>("state"))
+    ).toMatchObject({ listing: { guildId: "999", hostId: "42" }, hostId: "42" });
+  });
+
+  it("creates a room and posts its card in the announcement channel", async () => {
     const { calls, fetcher } = discord(goodRoutes);
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, fetcher);
     expect(response.status).toBe(200);
@@ -134,11 +150,30 @@ describe("app rooms", () => {
     expect(foreign.calls).toHaveLength(1);
   });
 
-  it("asks for a call when the person is not in one", async () => {
-    const silent = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [404, { code: 10065 }] });
-    const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, silent.fetcher);
-    expect(response.status).toBe(409);
-    expect(silent.calls.some((call) => call.init?.method === "POST")).toBe(false);
+  it("refuses members the server is still holding back", async () => {
+    const later = new Date(Date.now() + 60_000).toISOString();
+    for (const held of [{ pending: true }, { communication_disabled_until: later }]) {
+      const { calls, fetcher } = discord({
+        ...goodRoutes,
+        "GET /guilds/999/members/42": [200, { nick: "Aninha", ...held }]
+      });
+      const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, fetcher);
+      expect(response.status, JSON.stringify(held)).toBe(403);
+      expect(((await response.json()) as { error: string }).error).toMatch(/^You cannot stream yet/);
+      expect(calls.some((call) => call.init?.method === "POST")).toBe(false);
+    }
+  });
+
+  it("lets a member stream again once the timeout is over", async () => {
+    const { fetcher } = discord({
+      ...goodRoutes,
+      "GET /guilds/999/members/42": [
+        200,
+        { pending: false, communication_disabled_until: new Date(Date.now() - 60_000).toISOString() }
+      ]
+    });
+    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, fetcher);
+    expect(response.status).toBe(200);
   });
 
   it("refuses people outside the allowed servers", async () => {
@@ -150,11 +185,12 @@ describe("app rooms", () => {
   });
 
   it("does not guess when Discord fails", async () => {
-    const broken = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [500, {}] });
+    const broken = discord({ ...goodRoutes, "GET /guilds/999/members/42": [500, {}] });
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, broken.fetcher);
     expect(response.status).toBe(502);
     expect(broken.calls.some((call) => call.init?.method === "POST")).toBe(false);
   });
+
   it("reports when the bot cannot post", async () => {
     const muted = discord({ ...goodRoutes, [`POST /channels/${CHANNEL}/messages`]: [403, {}] });
     const response = await handleAppRequest(post("/api/app/rooms", undefined, "access"), bindings, muted.fetcher);
@@ -177,10 +213,10 @@ describe("app rooms", () => {
     expect(await runInDurableObject(room, (_, state) => state.storage.get("discordMessages"))).toBeUndefined();
   });
 
-  it("still asks for a call when nothing will be announced", async () => {
-    const silent = discord({ ...goodRoutes, "GET /guilds/999/voice-states/42": [404, { code: 10065 }] });
-    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, silent.fetcher);
-    expect(response.status).toBe(409);
+  it("still refuses outsiders when nothing will be announced", async () => {
+    const outsider = discord({ "GET /oauth2/@me": me });
+    const response = await handleAppRequest(post("/api/app/rooms", { announce: false }, "access"), bindings, outsider.fetcher);
+    expect(response.status).toBe(403);
   });
 
   it("is not configured without the announcement channel", async () => {

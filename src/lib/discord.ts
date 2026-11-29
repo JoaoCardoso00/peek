@@ -84,7 +84,7 @@ function appLink(interaction: DiscordInteraction, bindings: DiscordBindings): Re
     data: {
       flags: EPHEMERAL,
       content:
-        "Keep for Windows lets you choose which apps are heard. Download the installer, join a voice channel and start streaming.",
+        "Keep for Windows lets you choose which apps are heard. Download the installer, sign in with Discord and start streaming.",
       components: [actionRow(linkButton("Download Keep", bindings.APP_DOWNLOAD_URL || APP_DOWNLOAD_URL))],
       allowed_mentions: { parse: [] }
     }
