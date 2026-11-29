@@ -68,7 +68,7 @@ Discord sends a signed ping to verify the endpoint. Run `/share` in an allowed s
 
 ### Windows app
 
-The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the chat of the voice channel the streamer is connected to. The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
+The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the chat of the voice channel the streamer is connected to. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`). The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
 
 1. In the Developer Portal, open OAuth2, add the redirect `http://127.0.0.1:53682/callback`, and copy the client secret.
 2. Give the bot View Channel, Send Messages, and Embed Links in the voice channels people stream from.

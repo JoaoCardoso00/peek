@@ -4,6 +4,7 @@
  * GET  /api/app/oauth  public settings the app needs to start the Discord login
  * POST /api/app/oauth  trades a login code (or refresh token) for tokens; the client secret stays here
  * POST /api/app/rooms  creates a room and posts its card in the chat of the voice channel the person is in
+ * GET  /api/app/usage  how much of the Cloudflare TURN allowance was used, for anyone signed in to the app
  */
 import {
   DISCORD_API,
@@ -15,6 +16,7 @@ import {
   type DiscordBindings,
   type DiscordUser
 } from "./discord";
+import { turnUsage, type IceEnv } from "./ice";
 import { safeName } from "./names";
 
 /** Where the app listens for Discord's answer. Must be listed under OAuth2 Redirects in the portal. */
@@ -26,7 +28,7 @@ const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 type Fetcher = typeof fetch;
 
-export interface AppBindings extends DiscordBindings {
+export interface AppBindings extends DiscordBindings, IceEnv {
   DISCORD_APPLICATION_ID?: string;
   DISCORD_CLIENT_SECRET?: string;
 }
@@ -37,6 +39,7 @@ export async function handleAppRequest(request: Request, bindings: AppBindings, 
     if (path === "/api/app/oauth" && request.method === "GET") return oauthSettings(bindings);
     if (path === "/api/app/oauth" && request.method === "POST") return await exchangeToken(request, bindings, fetcher);
     if (path === "/api/app/rooms" && request.method === "POST") return await createStreamRoom(request, bindings, fetcher);
+    if (path === "/api/app/usage" && request.method === "GET") return await relayUsage(request, bindings, fetcher);
   } catch (error) {
     console.error("App request failed", path, error);
     return fail(502, "Could not reach Discord. Try again.");
@@ -132,7 +135,7 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
     return fail(503, "The Keep server is not configured for the app.");
   }
 
-  const accessToken = /^Bearer ([A-Za-z0-9._-]{1,512})$/.exec(request.headers.get("authorization") ?? "")?.[1];
+  const accessToken = bearer(request);
   if (!accessToken) return fail(401, "Sign in with Discord first.");
   const user = await identify(accessToken, clientId, fetcher);
   if (!user) return fail(401, "Sign in with Discord again.");
@@ -162,6 +165,19 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
     return fail(502, "The bot could not post in your voice channel. Check View Channel, Send Messages, and Embed Links.");
   }
   return reply({ ...created, hostName, avatarUrl });
+}
+
+async function relayUsage(request: Request, bindings: AppBindings, fetcher: Fetcher): Promise<Response> {
+  const clientId = bindings.DISCORD_APPLICATION_ID;
+  if (!clientId) return fail(503, "Discord login is not configured on this server.");
+  const accessToken = bearer(request);
+  if (!accessToken) return fail(401, "Sign in with Discord first.");
+  if (!(await identify(accessToken, clientId, fetcher))) return fail(401, "Sign in with Discord again.");
+  return reply(await turnUsage(bindings, Date.now(), fetcher));
+}
+
+function bearer(request: Request): string | undefined {
+  return /^Bearer ([A-Za-z0-9._-]{1,512})$/.exec(request.headers.get("authorization") ?? "")?.[1];
 }
 
 /** The voice channel the person is connected to, looking only at allowed servers. */

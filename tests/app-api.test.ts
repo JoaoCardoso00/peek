@@ -156,3 +156,71 @@ describe("app rooms", () => {
     expect(response.status).toBe(502);
   });
 });
+
+describe("app relay usage", () => {
+  const turn: AppBindings = {
+    ...bindings,
+    CF_TURN_KEY_ID: "key",
+    CF_TURN_API_TOKEN: "turn-token",
+    CF_ACCOUNT_ID: "a".repeat(32),
+    CF_ANALYTICS_API_TOKEN: "analytics-token",
+    TURN_EGRESS_LIMIT_GB: "750"
+  };
+
+  function get(token?: string) {
+    return new Request("https://keep.example/api/app/usage", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
+  }
+
+  /** Discord and the Cloudflare analytics API. `bytes` undefined means analytics is down. */
+  function services(bytes?: number) {
+    const calls: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/oauth2/@me")) return Response.json(me[1]);
+      if (bytes === undefined) return Response.json({}, { status: 500 });
+      return Response.json({
+        data: { viewer: { accounts: [{ usage: [{ sum: { egressBytes: bytes } }] }] } }
+      });
+    }) as typeof fetch;
+    return { calls, fetcher };
+  }
+
+  it("reports what was used and the limit, without any secret", async () => {
+    const response = await handleAppRequest(get("access"), turn, services(12_000_000_000).fetcher);
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(JSON.parse(text)).toEqual({
+      state: "ok",
+      usedBytes: 12_000_000_000,
+      limitBytes: 750_000_000_000,
+      windowDays: 31
+    });
+    expect(text).not.toContain("token");
+  });
+
+  it("says when the limit was reached or cannot be verified", async () => {
+    const full = await handleAppRequest(get("access"), turn, services(750_000_000_000).fetcher);
+    expect(await full.json()).toMatchObject({ state: "blocked" });
+    const down = await handleAppRequest(get("access"), turn, services().fetcher);
+    expect(await down.json()).toMatchObject({ state: "unknown", usedBytes: null });
+  });
+
+  it("says when there is no Cloudflare TURN", async () => {
+    const { calls, fetcher } = services(1);
+    const response = await handleAppRequest(get("access"), bindings, fetcher);
+    expect(await response.json()).toMatchObject({ state: "off", usedBytes: null });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("needs a signed-in person before touching analytics", async () => {
+    const { calls, fetcher } = services(1);
+    expect((await handleAppRequest(get(), turn, fetcher)).status).toBe(401);
+    expect(calls).toHaveLength(0);
+    const refused = discord({ "GET /oauth2/@me": [401, {}] });
+    expect((await handleAppRequest(get("old"), turn, refused.fetcher)).status).toBe(401);
+    expect(refused.calls).toHaveLength(1);
+  });
+});

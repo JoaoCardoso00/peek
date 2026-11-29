@@ -141,6 +141,23 @@ async function cloudflareTurn(keyId: string, apiToken: string, fetcher: Fetcher)
   return withoutBrowserBlockedPort(normalize(body.iceServers));
 }
 
+export interface TurnUsage {
+  /** "ok" relays traffic; "blocked" reached the limit; "unknown" could not be verified; "off" has no Cloudflare TURN. */
+  state: "ok" | "blocked" | "unknown" | "off";
+  usedBytes: number | null;
+  limitBytes: number;
+  windowDays: number;
+}
+
+/** What the Windows app shows about the relay allowance. Matches the guard below. */
+export async function turnUsage(env: IceEnv, now = Date.now(), fetcher: Fetcher = fetch): Promise<TurnUsage> {
+  const base = { usedBytes: null, limitBytes: configuredLimitBytes(env), windowDays: TURN_USAGE_WINDOW_DAYS };
+  if (!env.CF_TURN_KEY_ID || !env.CF_TURN_API_TOKEN) return { ...base, state: "off" };
+  const used = await recentEgressBytes(env, now, fetcher);
+  if (used === null) return { ...base, state: "unknown" };
+  return { ...base, state: used >= base.limitBytes ? "blocked" : "ok", usedBytes: used };
+}
+
 export async function iceServers(env: IceEnv, now = Date.now(), fetcher: Fetcher = fetch): Promise<IceServer[]> {
   const servers: IceServer[] = env.STUN_URL
     ? [{ urls: env.STUN_URL }]
