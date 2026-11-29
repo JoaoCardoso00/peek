@@ -115,6 +115,15 @@ export function zoomPhase(status: ViewerStatus): ZoomPhase {
   return status === "connecting" || status === "joining" ? "held" : "off";
 }
 
+/**
+ * Where an offset from the center of the screen falls inside the player, which may be
+ * turned 90 degrees clockwise.
+ */
+export function toPlayer(offset: Point, turned: boolean): Point {
+  // `|| 0` turns -0 into 0.
+  return turned ? { x: offset.y, y: -offset.x || 0 } : offset;
+}
+
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const middle = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
@@ -125,7 +134,8 @@ const middle = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b
 export function useZoom(
   playerRef: RefObject<HTMLElement | null>,
   videoRef: RefObject<HTMLVideoElement | null>,
-  phase: ZoomPhase
+  phase: ZoomPhase,
+  turned = false
 ) {
   const [view, setView] = useState(NORMAL);
   const [dragging, setDragging] = useState(false);
@@ -150,7 +160,8 @@ export function useZoom(
     });
     const pointAt = (event: MouseEvent): Point => {
       const box = player.getBoundingClientRect();
-      return { x: event.clientX - box.left - box.width / 2, y: event.clientY - box.top - box.height / 2 };
+      const offset = { x: event.clientX - box.left - box.width / 2, y: event.clientY - box.top - box.height / 2 };
+      return toPlayer(offset, turned);
     };
     const zoomBy = (factor: number, point: Point) => {
       const frame = measure();
@@ -268,7 +279,7 @@ export function useZoom(
       document.removeEventListener("keydown", key);
       setDragging(false);
     };
-  }, [active, playerRef, videoRef]);
+  }, [active, turned, playerRef, videoRef]);
 
   const reset = useCallback(() => setView(NORMAL), []);
   return { view, zoomed: isZoomed(view), dragging, reset };

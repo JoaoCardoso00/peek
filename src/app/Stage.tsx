@@ -4,6 +4,7 @@ import type { Route } from "./route";
 import { getDisplayMediaSupported, listAudioInputs, requestAudioAccess, type AudioInput } from "./rtc";
 import { useHost, type Viewer } from "./useHost";
 import { useViewer } from "./useViewer";
+import { useTurn } from "./turn";
 import { useZoom, zoomLabel, zoomPhase, zoomTransform } from "./zoom";
 
 type Role = { kind: "loading" } | { kind: "host"; token: string } | { kind: "viewer" };
@@ -426,7 +427,8 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
   const [watchersOpen, setWatchersOpen] = useState(false);
   const [routeOpen, setRouteOpen] = useState(false);
   const hudHidden = useAutoHideHud(stageRef, viewer.status === "live", watchersOpen || routeOpen);
-  const zoom = useZoom(stageRef, videoRef, zoomPhase(viewer.status));
+  const turn = useTurn(zoomPhase(viewer.status));
+  const zoom = useZoom(stageRef, videoRef, zoomPhase(viewer.status), turn.turned);
   const videoClass =
     viewer.status === "live"
       ? `zoomable${zoom.zoomed ? " is-zoomed" : ""}${zoom.dragging ? " is-dragging" : ""}`
@@ -438,12 +440,13 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
   };
 
   const fullscreen = () => {
-    const stage = stageRef.current;
+    // The page, not the player: a full screen element could not be turned.
+    const page = document.documentElement;
     const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
     if (document.fullscreenElement) {
       void document.exitFullscreen();
-    } else if (stage?.requestFullscreen) {
-      void stage.requestFullscreen();
+    } else if (page.requestFullscreen) {
+      void page.requestFullscreen();
     } else if (video?.webkitEnterFullscreen) {
       video.webkitEnterFullscreen();
     }
@@ -458,7 +461,11 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
 
   return (
     <>
-      <main ref={stageRef} className={`stage${hudHidden ? " hud-hidden" : ""}`} data-state={state}>
+      <main
+        ref={stageRef}
+        className={`stage${hudHidden ? " hud-hidden" : ""}${turn.turned ? " turned" : ""}`}
+        data-state={state}
+      >
         <video
           ref={videoRef}
           id="video"
@@ -532,6 +539,11 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
                   {zoomLabel(zoom.view)} · Redefinir
                 </button>
               )}
+              {turn.available && (
+                <button className="btn btn-ghost" type="button" aria-pressed={turn.turned} onClick={turn.toggle}>
+                  Girar
+                </button>
+              )}
               <button className="btn btn-ghost" type="button" onClick={copy}>
                 Copiar link
               </button>
@@ -544,14 +556,17 @@ function ViewerRoom({ roomId, initialName }: { roomId: string; initialName: stri
                   onUnmute={viewer.unmute}
                 />
               )}
-              <button className="btn btn-ghost hide-on-phone" type="button" onClick={fullscreen}>
-                Tela cheia
-              </button>
+              {!turn.turned && (
+                <button className="btn btn-ghost hide-on-phone" type="button" onClick={fullscreen}>
+                  Tela cheia
+                </button>
+              )}
             </div>
           </div>
         )}
+        {/* Inside the player, so that it turns with it. */}
+        <Toast message={toast} />
       </main>
-      <Toast message={toast} />
     </>
   );
 }

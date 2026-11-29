@@ -8,6 +8,7 @@ import {
   pictureSize,
   resizeView,
   takesTyping,
+  toPlayer,
   zoomLabel,
   zoomPhase,
   zoomTransform,
@@ -88,6 +89,13 @@ describe("zoom", () => {
     }
     expect(isZoomed({ scale: 1.1, x: 0, y: 0 })).toBe(true);
     expect(zoomLabel({ scale: 2.4596, x: 0, y: 0 })).toBe("2,5×");
+  });
+
+  it("reads the fingers in the player's own directions when it is turned", () => {
+    expect(toPlayer({ x: 3, y: 4 }, false)).toEqual({ x: 3, y: 4 });
+    // Down the screen is rightwards in a player turned clockwise; leftwards is its down.
+    expect(toPlayer({ x: 0, y: 10 }, true)).toEqual({ x: 10, y: 0 });
+    expect(toPlayer({ x: -10, y: 0 }, true)).toEqual({ x: 0, y: 10 });
   });
 
   it("follows the gesture from the first movement, before it counts as zoomed", () => {
