@@ -71,7 +71,7 @@ Discord sends a signed ping to verify the endpoint. Run `/share` in an allowed s
 
 ### Windows app
 
-The Windows app (a separate repository, `keep-app`) signs the streamer in with Discord, creates a room, and the bot posts its card in the `DISCORD_ANNOUNCE_CHANNEL_ID` text channel (set in `wrangler.jsonc`), unless the streamer turns the announcement off. The streamer still has to be in a voice channel. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
+The Windows app, in [`windows-app/`](windows-app/README.md), signs the streamer in with Discord, creates a room, and the bot posts its card in the `DISCORD_ANNOUNCE_CHANNEL_ID` text channel (set in `wrangler.jsonc`), unless the streamer turns the announcement off. The streamer still has to be in a voice channel. Signed-in people also see in the app how much of the TURN allowance was used (`GET /api/app/usage`).
 
 The app shows who is live (`GET /api/app/lives`, a WebSocket) to signed-in members of the servers in `DISCORD_GUILD_IDS`; each person only sees streams from servers they belong to. Rooms from `/share` are listed too; app users can opt out. A single `DirectoryDO` keeps the list, added by the `v2` migration. The streamer must be in a call in one of the servers in `DISCORD_GUILD_IDS`. `/app` replies with the download link (the latest GitHub release, or `APP_DOWNLOAD_URL`). `/share` keeps working as before.
 

@@ -1,0 +1,6 @@
+/app/target/
+/dist/
+*.log
+*.wav
+.dev.vars
+.env

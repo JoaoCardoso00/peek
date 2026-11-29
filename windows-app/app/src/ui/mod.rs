@@ -1,0 +1,1017 @@
+//! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view` (a
+//! estrutura), `stream` e `settings` (as telas), `sidebar` e `widgets`.
+
+#[cfg(debug_assertions)]
+mod preview;
+mod settings;
+mod sidebar;
+mod stream;
+mod view;
+mod widgets;
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, anyhow};
+use eframe::egui;
+use keep::{
+    account::{self, Account},
+    audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
+    config::{AudioMode, Config, SavedSource},
+    hotkey::Hotkey,
+    lives,
+    presence::{Activity, Presence},
+    server::{RelayReport, RelayUsage, Server, Unauthorized},
+    session::{Options, Phase, Session},
+    tray::{self, Tray},
+    update::{self, Release},
+    video::{
+        pipeline::VideoSettings,
+        sources::{self, Source, SourceId},
+    },
+};
+
+const APPS_REFRESH: Duration = Duration::from_secs(2);
+/// De quanto em quanto tempo a lista de programas confere se está sendo vista.
+const APPS_WATCH: Duration = Duration::from_millis(250);
+/// A consulta de atualização espera o app terminar de abrir.
+const UPDATE_DELAY: Duration = Duration::from_secs(10);
+/// Intervalos entre redesenhos durante a transmissão: com a janela em uso, atrás de
+/// outra (como um jogo) e minimizada.
+const LIVE_FOCUSED: Duration = Duration::from_millis(100);
+const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
+const IDLE: Duration = Duration::from_secs(1);
+const STORAGE_REFRESH: Duration = Duration::from_secs(2);
+/// O servidor também guarda a consulta por um minuto.
+const USAGE_REFRESH: Duration = Duration::from_secs(60);
+const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+
+enum Event {
+    PerAppSupport(bool),
+    Apps(Vec<sessions::AudioApp>),
+    Login(Result<Account>),
+    Avatar(egui::ColorImage),
+    Started(Result<Box<Session>>, Box<Account>),
+    Stopped,
+    Update(Result<Option<Release>>),
+    UpdateProgress(u64),
+    UpdatePrepared(Result<update::Prepared>),
+    /// Hora da consulta feita sozinha depois de abrir.
+    AutoCheck,
+    UpdateApplied(Result<()>),
+    Tray(tray::Command),
+    /// O uso e, para o dono do bot, o consumo por live.
+    Usage(Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
+    /// Novidade da lista de lives, com o servidor e a conta da conexão.
+    Lives((String, String), lives::Update),
+    Renewed(Box<Account>),
+    /// Foto de alguém da lista; `None` se não carregou.
+    Photo(String, Option<egui::ColorImage>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Screen {
+    Stream,
+    Settings,
+}
+
+enum Stream {
+    Idle,
+    Starting,
+    Live(Box<Session>),
+    Stopping,
+}
+
+/// Envia eventos para a janela e pede que ela se redesenhe.
+#[derive(Clone)]
+struct Mailbox {
+    sender: mpsc::Sender<Event>,
+    context: egui::Context,
+}
+
+impl Mailbox {
+    fn post(&self, event: Event) -> bool {
+        let delivered = self.sender.send(event).is_ok();
+        self.context.request_repaint();
+        delivered
+    }
+
+    /// `false` quando o Windows não conseguiu criar a tarefa.
+    fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) -> bool {
+        let mailbox = self.clone();
+        let spawned =
+            std::thread::Builder::new().name(name.to_owned()).spawn(move || work(mailbox));
+        if let Err(error) = &spawned {
+            log::error!("não foi possível criar a tarefa {name}: {error}");
+        }
+        spawned.is_ok()
+    }
+}
+
+pub struct KeepApp {
+    mailbox: Mailbox,
+    events: mpsc::Receiver<Event>,
+    screen: Screen,
+    config: Config,
+    saved: Config,
+    server_input: String,
+    account: Option<Account>,
+    avatar: Option<egui::TextureHandle>,
+    /// Logotipo da tela de entrada.
+    logo: egui::TextureHandle,
+    /// Presente enquanto o login está em andamento; ligar cancela.
+    login: Option<Arc<AtomicBool>>,
+    monitors: Vec<Source>,
+    windows: Vec<Source>,
+    source: Option<SourceId>,
+    apps: Vec<sessions::AudioApp>,
+    selection: SharedSelection,
+    per_app: bool,
+    /// A seção de áudio está à vista: só então os programas com som são listados.
+    apps_wanted: Arc<AtomicBool>,
+    /// Janela minimizada ou só na bandeja.
+    away: bool,
+    stream: Stream,
+    error: Option<String>,
+    link_copied: bool,
+    release: Option<Release>,
+    update_busy: bool,
+    update_status: String,
+    update_deferred: bool,
+    update_ready: Option<update::Prepared>,
+    /// A versão nova está sendo aberta; a janela fica parada até ela confirmar.
+    restarting: bool,
+    /// Presente enquanto a transmissão aparece no status do Discord.
+    presence: Option<Presence>,
+    /// Tamanho da pasta de dados e quando foi medido.
+    storage: Option<(Instant, u64)>,
+    /// Ausente se o Windows não criou o ícone.
+    tray: Option<Tray>,
+    tray_state: tray::State,
+    /// Atalho já pedido ao Windows (`None` desligado) e se ele foi aceito.
+    hotkey: Option<(Option<Hotkey>, bool)>,
+    /// Esperando a pessoa apertar a nova combinação.
+    capturing: bool,
+    capture_problem: Option<&'static str>,
+    /// Janela fora da barra de tarefas, só com o ícone na bandeja.
+    hidden: bool,
+    was_minimized: bool,
+    /// A pessoa está olhando para o Keep: dispensa os avisos do Windows.
+    attentive: bool,
+    /// Último aviso sobre a imagem já mostrado.
+    notice: Option<&'static str>,
+    /// Uso da Cloudflare e quando foi consultado.
+    usage: Option<(Instant, Result<RelayUsage, String>)>,
+    usage_busy: bool,
+    /// Só para o dono: o consumo por live no período escolhido, em dias.
+    report: Option<Result<RelayReport, String>>,
+    report_days: u32,
+    live_list: sidebar::LiveList,
+    /// Fotos da lista, por endereço; `None` enquanto carrega ou se falhou.
+    photos: HashMap<String, Option<egui::TextureHandle>>,
+    #[cfg(debug_assertions)]
+    preview: Option<preview::Preview>,
+}
+
+impl KeepApp {
+    /// O aviso fica no site do servidor configurado.
+    fn open_privacy(&mut self) {
+        let opened = self
+            .server()
+            .and_then(|server| keep::shell::open_url(&format!("{}/privacidade", server.url())));
+        if let Err(error) = opened {
+            self.error = Some(capitalize(&format!("{error:#}")));
+        }
+    }
+
+    fn open_licenses(&mut self) {
+        if let Err(error) = show_licenses() {
+            self.error = Some(capitalize(&format!("{error:#}")));
+        }
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        widgets::theme(&cc.egui_ctx);
+        let (sender, events) = mpsc::channel();
+        let mailbox = Mailbox { sender, context: cc.egui_ctx.clone() };
+        let config = Config::load();
+        let mut app = Self {
+            mailbox,
+            events,
+            screen: Screen::Stream,
+            saved: config.clone(),
+            server_input: config.server_url.clone(),
+            selection: Arc::new(Mutex::new(config.audio.clone())),
+            config,
+            account: None,
+            avatar: None,
+            logo: cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR),
+            login: None,
+            monitors: Vec::new(),
+            windows: Vec::new(),
+            source: None,
+            apps: Vec::new(),
+            per_app: true,
+            apps_wanted: Arc::default(),
+            away: false,
+            stream: Stream::Idle,
+            error: None,
+            link_copied: false,
+            release: None,
+            update_busy: false,
+            update_status: String::new(),
+            update_deferred: false,
+            update_ready: None,
+            restarting: false,
+            presence: None,
+            storage: None,
+            tray: None,
+            tray_state: tray::State::default(),
+            hotkey: None,
+            capturing: false,
+            capture_problem: None,
+            hidden: false,
+            was_minimized: false,
+            attentive: true,
+            notice: None,
+            usage: None,
+            usage_busy: false,
+            report: None,
+            report_days: 31,
+            live_list: sidebar::LiveList::default(),
+            photos: HashMap::new(),
+            #[cfg(debug_assertions)]
+            preview: preview::Preview::from_env(),
+        };
+        app.restore_account();
+        app.start_background();
+        app.start_tray();
+        update::finish_startup();
+        #[cfg(debug_assertions)]
+        if app.preview.is_some() {
+            // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
+            let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
+            app.account = (!signed_out).then(Account::preview);
+            app.refresh_sources();
+            if signed_out {
+                app.avatar = None;
+            }
+            // `KEEP_UI_PREVIEW_SETTINGS` abre direto nas Configurações.
+            if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
+                app.screen = Screen::Settings;
+            }
+        }
+        app
+    }
+
+    fn start_background(&self) {
+        let wanted = self.apps_wanted.clone();
+        self.mailbox.spawn("audio-apps", move |mailbox| {
+            let mut supported = None;
+            let mut next = Instant::now();
+            loop {
+                std::thread::sleep(APPS_WATCH);
+                if !wanted.load(Ordering::Relaxed) {
+                    // Ao voltar à vista, a lista é atualizada na hora.
+                    next = Instant::now();
+                    continue;
+                }
+                if supported.is_none() {
+                    let found = process_loopback_supported();
+                    supported = Some(found);
+                    mailbox.post(Event::PerAppSupport(found));
+                }
+                if Instant::now() < next {
+                    continue;
+                }
+                next = Instant::now() + APPS_REFRESH;
+                match sessions::audio_apps() {
+                    Ok(apps) => {
+                        if !mailbox.post(Event::Apps(apps)) {
+                            break;
+                        }
+                    }
+                    Err(error) => log::warn!("não foi possível listar o áudio: {error:#}"),
+                }
+            }
+        });
+        self.mailbox.spawn("update-delay", |mailbox| {
+            std::thread::sleep(UPDATE_DELAY);
+            mailbox.post(Event::AutoCheck);
+        });
+    }
+    fn check_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = "Consultando atualizações…".into();
+        self.update_deferred = false;
+        self.mailbox.spawn("update-check", |mailbox| {
+            mailbox.post(Event::Update(update::check()));
+        });
+    }
+
+    fn download_update(&mut self) {
+        if self.update_busy || !matches!(self.stream, Stream::Idle) || self.login.is_some() {
+            return;
+        }
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        self.update_busy = true;
+        self.update_status = "Preparando atualização…".into();
+        self.mailbox.spawn("update-download", move |mailbox| {
+            let mut last = 0;
+            let result = update::prepare(&release, |bytes| {
+                if bytes - last >= 256 * 1024 {
+                    last = bytes;
+                    mailbox.post(Event::UpdateProgress(bytes));
+                }
+            });
+            mailbox.post(Event::UpdatePrepared(result));
+        });
+    }
+
+    fn start_tray(&mut self) {
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        let mailbox = self.mailbox.clone();
+        match Tray::start(move |command| {
+            mailbox.post(Event::Tray(command));
+        }) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(error) => log::warn!("sem ícone na bandeja: {error:#}"),
+        }
+    }
+
+    /// A tela selecionada é a que a pessoa escolheu (ou ela nunca escolheu).
+    fn source_matches_choice(&self) -> bool {
+        let Some(saved) = &self.config.source else {
+            return true;
+        };
+        self.source.is_some_and(|id| {
+            sources::describe(id, &self.monitors, &self.windows).as_ref() == Some(saved)
+        })
+    }
+
+    /// Nome da escolha que não está disponível agora.
+    fn missing_source(&self) -> Option<String> {
+        let saved = self.config.source.as_ref()?;
+        if sources::find(saved, &self.monitors, &self.windows).is_some() {
+            return None;
+        }
+        Some(match saved {
+            SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
+            SavedSource::Window { title, .. } => title.clone(),
+        })
+    }
+
+    /// Guarda uma escolha feita na lista.
+    fn remember_source(&mut self) {
+        if let Some(id) = self.source {
+            self.config.source = sources::describe(id, &self.monitors, &self.windows);
+        }
+    }
+
+    /// Consulta o uso da Cloudflare, se estiver desatualizado ou se a pessoa pedir.
+    fn refresh_usage(&mut self, force: bool) {
+        let fresh = self.usage.as_ref().is_some_and(|(at, _)| at.elapsed() < USAGE_REFRESH);
+        if self.usage_busy || (fresh && !force) || self.login.is_some() {
+            return;
+        }
+        let (Some(mut account), Ok(server)) = (self.account.clone(), self.server()) else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        let days = self.report_days;
+        self.usage_busy = self.mailbox.spawn("usage", move |mailbox| {
+            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                let usage = server.relay_usage(&token)?;
+                // Na mesma tarefa, para a sessão não ser renovada por duas ao mesmo tempo.
+                let report = usage.owner.then(|| server.relay_report(&token, days));
+                Ok((usage, report))
+            });
+            mailbox.post(Event::Usage(result, Box::new(account)));
+        });
+    }
+
+    fn show_window(&mut self, context: &egui::Context) {
+        self.hidden = false;
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Aviso do Windows, só quando a pessoa não está olhando para o Keep.
+    fn notify(&self, text: &str) {
+        if !self.attentive
+            && let Some(tray) = &self.tray
+        {
+            tray.notify(text);
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.notify(&message);
+        self.error = Some(message);
+    }
+
+    /// Pedido da bandeja ou do atalho para iniciar ou parar.
+    fn toggle_stream(&mut self) {
+        if self.restarting || self.capturing || self.login.is_some() {
+            return;
+        }
+        match self.stream {
+            Stream::Live(_) => self.stop_stream(),
+            Stream::Idle => {
+                if self.account.is_none() {
+                    self.fail("Abra o Keep e entre com o Discord primeiro.".into());
+                    return;
+                }
+                self.refresh_sources();
+                // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
+                if let Some(name) = self.missing_source() {
+                    self.fail(format!(
+                        "“{name}” não está disponível. Abra-a ou escolha outra no Keep."
+                    ));
+                    return;
+                }
+                self.start_stream();
+            }
+            Stream::Starting | Stream::Stopping => {}
+        }
+    }
+
+    fn run_command(&mut self, command: tray::Command, context: &egui::Context) {
+        match command {
+            tray::Command::Toggle => self.toggle_stream(),
+            tray::Command::Show => self.show_window(context),
+            tray::Command::CopyLink => {
+                if let Stream::Live(session) = &self.stream {
+                    context.copy_text(session.link.clone());
+                    self.link_copied = true;
+                    self.notify("Link copiado.");
+                }
+            }
+            tray::Command::Quit => {
+                if !self.restarting {
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Mantém o menu, o atalho e os avisos de acordo com a situação.
+    fn sync_tray(&mut self) {
+        let notice = match &self.stream {
+            Stream::Live(session) => session.video_notice(),
+            _ => None,
+        };
+        if notice != self.notice {
+            self.notice = notice;
+            if let Some(notice) = notice {
+                self.notify(notice);
+            }
+        }
+        let state = match &self.stream {
+            Stream::Live(_) => tray::State::Live,
+            Stream::Idle if self.account.is_none() => tray::State::SignedOut,
+            Stream::Idle if self.login.is_none() && !self.restarting => tray::State::Idle,
+            _ => tray::State::Busy,
+        };
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        if state != self.tray_state {
+            tray.set_state(state);
+            self.tray_state = state;
+        }
+        // Só depois do login; e solto enquanto a pessoa escolhe outra combinação, para
+        // que apertá-la não inicie uma transmissão.
+        let wanted = (self.config.hotkey && self.account.is_some() && !self.capturing)
+            .then_some(self.config.hotkey_keys);
+        if self.hotkey.is_none_or(|(applied, _)| applied != wanted) {
+            self.hotkey = Some((wanted, tray.set_hotkey(wanted)));
+        }
+    }
+
+    fn server(&self) -> Result<Server> {
+        Server::new(&self.config.server_url)
+    }
+
+    fn restore_account(&mut self) {
+        self.avatar = None;
+        self.usage = None;
+        self.account = self.server().ok().and_then(|server| Account::load(&server));
+        self.fetch_avatar();
+        // Listar as janelas só faz sentido para quem já pode transmitir.
+        if self.account.is_some() {
+            self.refresh_sources();
+        }
+    }
+
+    fn fetch_avatar(&self) {
+        let Some(url) = self.account.as_ref().and_then(|a| a.user.avatar_url.clone()) else {
+            return;
+        };
+        self.mailbox.spawn("avatar", move |mailbox| match download_avatar(&url) {
+            Ok(image) => {
+                mailbox.post(Event::Avatar(image));
+            }
+            Err(error) => log::warn!("foto não carregada: {error:#}"),
+        });
+    }
+
+    /// Baixa uma foto da lista uma única vez.
+    fn fetch_photo(&mut self, url: String) {
+        if self.photos.contains_key(&url) {
+            return;
+        }
+        self.photos.insert(url.clone(), None);
+        self.mailbox.spawn("photo", move |mailbox| {
+            let image = download_avatar(&url)
+                .inspect_err(|error| log::warn!("foto não carregada: {error:#}"))
+                .ok();
+            mailbox.post(Event::Photo(url, image));
+        });
+    }
+
+    fn refresh_sources(&mut self) {
+        self.monitors = sources::monitors();
+        self.windows = sources::windows();
+        // Fora da transmissão, a escolha lembrada volta assim que aparecer.
+        if matches!(self.stream, Stream::Idle)
+            && !self.source_matches_choice()
+            && let Some(saved) = &self.config.source
+            && let Some(found) = sources::find(saved, &self.monitors, &self.windows)
+        {
+            self.source = Some(found);
+        }
+        let known = |id| self.monitors.iter().chain(&self.windows).any(|s| s.id == id);
+        if !self.source.is_some_and(known) {
+            self.source = self.monitors.first().map(|s| s.id);
+        }
+    }
+
+    fn apply_server(&mut self) {
+        match keep::server::normalize_url(&self.server_input) {
+            Ok(url) => {
+                self.server_input.clone_from(&url);
+                self.config.server_url = url;
+                self.error = None;
+                self.restore_account();
+            }
+            Err(error) => self.error = Some(capitalize(&error.to_string())),
+        }
+    }
+
+    fn log_in(&mut self) {
+        let server = match self.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.error = Some(capitalize(&error.to_string()));
+                return;
+            }
+        };
+        self.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.login = Some(cancel.clone());
+        self.mailbox.spawn("login", move |mailbox| {
+            let result = account::login(&server, &cancel);
+            if !cancel.load(Ordering::Acquire) {
+                mailbox.post(Event::Login(result));
+            }
+        });
+    }
+
+    fn cancel_login(&mut self) {
+        if let Some(cancel) = self.login.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn log_out(&mut self) {
+        // Fecha a conexão da lista antes de apagar a sessão.
+        self.live_list = sidebar::LiveList::default();
+        Account::forget();
+        self.usage = None;
+        self.report = None;
+        self.account = None;
+        self.avatar = None;
+        self.screen = Screen::Stream;
+    }
+
+    fn start_stream(&mut self) {
+        let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
+            return;
+        };
+        let server = match self.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.error = Some(capitalize(&error.to_string()));
+                return;
+            }
+        };
+        self.error = None;
+        self.link_copied = false;
+        self.stream = Stream::Starting;
+        let (listed, announce) = (self.config.list_me, self.config.announce);
+        let options = Options {
+            server: server.clone(),
+            video: VideoSettings {
+                resolution: self.config.resolution,
+                fps: self.config.fps,
+                stretch: self.config.stretch,
+                force_software: false,
+            },
+            source,
+            max_bitrate_kbps: self.config.max_bitrate_kbps,
+            audio: self.selection.clone(),
+        };
+        self.mailbox.spawn("start", move |mailbox| {
+            // Renova a sessão antes de preparar a captura.
+            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                Session::start(options, || server.create_room(&token, listed, announce))
+                    .map(Box::new)
+            });
+            mailbox.post(Event::Started(result, Box::new(account)));
+        });
+    }
+
+    fn stop_stream(&mut self) {
+        if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
+            // Encerrar espera a sala ser avisada; fora da thread da janela.
+            self.mailbox.spawn("stop", move |mailbox| {
+                drop(session);
+                mailbox.post(Event::Stopped);
+            });
+        } else {
+            self.stream = Stream::Idle;
+        }
+    }
+
+    fn receive(&mut self, context: &egui::Context) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::PerAppSupport(supported) => {
+                    self.per_app = supported;
+                    let mode = self.config.audio.mode;
+                    if !supported && matches!(mode, AudioMode::Apps | AudioMode::SystemExcept) {
+                        self.config.audio.mode = AudioMode::System;
+                    }
+                }
+                Event::Apps(apps) => {
+                    self.apps = apps;
+                    // A janela lembrada (como a de um jogo) pode ter acabado de abrir.
+                    if matches!(self.stream, Stream::Idle)
+                        && matches!(self.config.source, Some(SavedSource::Window { .. }))
+                        && !self.source_matches_choice()
+                    {
+                        self.refresh_sources();
+                    }
+                }
+                Event::Tray(command) => self.run_command(command, context),
+                Event::Lives(owner, update) => self.receive_lives(owner, update),
+                Event::Renewed(account) => {
+                    if let Some(current) = &mut self.account {
+                        current.adopt(*account);
+                    }
+                }
+                Event::Photo(url, image) => {
+                    let texture = image.map(|image| {
+                        context.load_texture(&url, image, egui::TextureOptions::LINEAR)
+                    });
+                    self.photos.insert(url, texture);
+                }
+                Event::Usage(result, account) => {
+                    self.usage_busy = false;
+                    if let Some(current) = &mut self.account {
+                        current.adopt(*account);
+                        let describe = |error: anyhow::Error| capitalize(&format!("{error:#}"));
+                        let result = result.map(|(usage, report)| {
+                            self.report = report.map(|report| report.map_err(describe));
+                            usage
+                        });
+                        self.usage = Some((Instant::now(), result.map_err(describe)));
+                    }
+                }
+                Event::Login(result) => {
+                    self.login = None;
+                    match result {
+                        Ok(account) => {
+                            self.account = Some(account);
+                            self.fetch_avatar();
+                            self.refresh_sources();
+                            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                        Err(error) => self.error = Some(capitalize(&format!("{error:#}"))),
+                    }
+                }
+                Event::Avatar(image) => {
+                    self.avatar =
+                        Some(context.load_texture("avatar", image, egui::TextureOptions::LINEAR));
+                }
+                Event::Started(result, account) => {
+                    // A sessão pode ter sido renovada mesmo que o resto tenha falhado.
+                    self.account = Some(*account);
+                    match result {
+                        Ok(session) => {
+                            context.copy_text(session.link.clone());
+                            self.link_copied = true;
+                            self.stream = Stream::Live(session);
+                            self.notify("Transmissão iniciada. O link foi copiado.");
+                        }
+                        Err(error) => {
+                            log::error!("a transmissão não iniciou: {error:#}");
+                            self.stream = Stream::Idle;
+                            if error.downcast_ref::<Unauthorized>().is_some() {
+                                self.log_out();
+                            }
+                            self.fail(capitalize(&describe(&error)));
+                        }
+                    }
+                }
+                Event::Stopped => {
+                    self.stream = Stream::Idle;
+                    // Se parou sozinha, o motivo já foi avisado.
+                    if self.error.is_none() {
+                        self.notify("Transmissão encerrada.");
+                    }
+                }
+                Event::AutoCheck => self.check_update(),
+                Event::Update(result) => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(release) => {
+                            self.update_status = if release.is_some() {
+                                "Nova versão disponível.".into()
+                            } else {
+                                "Você está na versão mais recente.".into()
+                            };
+                            self.release = release;
+                        }
+                        Err(error) => {
+                            log::warn!("consulta de atualização: {error:#}");
+                            self.update_status = "Não foi possível consultar atualizações.".into();
+                        }
+                    }
+                }
+                Event::UpdateProgress(bytes) => {
+                    self.update_status = format!("Baixando: {:.1} MB…", bytes as f64 / 1048576.0);
+                }
+                Event::UpdatePrepared(result) => match result {
+                    Ok(prepared) => {
+                        self.update_status = "Download verificado. Pronto para reiniciar.".into();
+                        self.update_ready = Some(prepared);
+                    }
+                    Err(error) => {
+                        self.update_busy = false;
+                        self.update_status = "Não foi possível preparar a atualização.".into();
+                        self.error = Some(format!("{error:#}"));
+                    }
+                },
+                Event::UpdateApplied(result) => {
+                    self.restarting = false;
+                    match result {
+                        // A versão nova já abriu.
+                        Ok(()) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(error) => self.update_failed(&error),
+                    }
+                }
+            }
+        }
+        let ended = match &self.stream {
+            Stream::Live(session) => match session.phase() {
+                Phase::Ended(reason) => Some(reason),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(reason) = ended {
+            self.fail(reason);
+            self.stop_stream();
+        }
+        self.sync_presence();
+        self.sync_tray();
+        self.sync_lives(self.away);
+        if matches!(self.stream, Stream::Idle)
+            && self.login.is_none()
+            && let Some(prepared) = self.update_ready.take()
+        {
+            self.restart_into(prepared);
+        }
+    }
+
+    /// Abre a versão nova. As configurações são salvas antes, porque ela vai lê-las.
+    fn restart_into(&mut self, prepared: update::Prepared) {
+        let started = self.config.save().and_then(|()| {
+            self.update_status = "Reiniciando…".into();
+            let spawned = self.mailbox.spawn("update-apply", move |mailbox| {
+                mailbox.post(Event::UpdateApplied(prepared.apply()));
+            });
+            spawned.then_some(()).ok_or_else(|| anyhow!("o Windows não deixou iniciar a troca"))
+        });
+        match started {
+            Ok(()) => self.restarting = true,
+            Err(error) => self.update_failed(&error),
+        }
+    }
+
+    fn update_failed(&mut self, error: &anyhow::Error) {
+        self.update_busy = false;
+        self.update_status = "Não foi possível atualizar.".into();
+        self.error = Some(capitalize(&format!("{error:#}")));
+    }
+    /// O status do Discord existe só com a transmissão no ar e a opção ligada.
+    fn sync_presence(&mut self) {
+        let activity = match &self.stream {
+            Stream::Live(session) if self.config.discord_status => {
+                let status = session.status();
+                matches!(status.phase, Phase::Live | Phase::Reconnecting).then(|| Activity {
+                    viewers: status.viewers.len(),
+                    started: session.started,
+                    link: self.config.discord_watch_button.then(|| session.link.clone()),
+                })
+            }
+            _ => None,
+        };
+        let Some(activity) = activity else {
+            self.presence = None;
+            return;
+        };
+        if self.presence.is_none() {
+            self.presence = self.server().ok().map(Presence::start);
+        }
+        if let Some(presence) = &mut self.presence {
+            presence.update(activity);
+        }
+    }
+
+    /// Tamanho da pasta de dados, medido de novo a cada poucos segundos.
+    fn storage_size(&mut self, dir: &std::path::Path) -> u64 {
+        match self.storage {
+            Some((measured, size)) if measured.elapsed() < STORAGE_REFRESH => size,
+            _ => {
+                let size = keep::config::dir_size(dir);
+                self.storage = Some((Instant::now(), size));
+                size
+            }
+        }
+    }
+
+    /// Leva mudanças da tela para o disco e para a transmissão em andamento.
+    fn persist(&mut self) {
+        if let Stream::Live(session) = &self.stream {
+            session.set_stretch(self.config.stretch);
+        }
+        if self.config.audio != self.saved.audio {
+            *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = self.config.audio.clone();
+        }
+        if self.config != self.saved {
+            #[cfg(debug_assertions)]
+            if self.preview.is_some() {
+                return;
+            }
+            if let Err(error) = self.config.save() {
+                log::warn!("{error:#}");
+            }
+            self.saved = self.config.clone();
+        }
+    }
+}
+
+impl eframe::App for KeepApp {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        let (minimized, focused) = context.input(|i| {
+            let viewport = i.viewport();
+            (viewport.minimized == Some(true), viewport.focused != Some(false))
+        });
+        if minimized
+            && !self.was_minimized
+            && self.config.minimize_to_tray
+            && self.tray.is_some()
+            && !self.restarting
+        {
+            self.hidden = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.was_minimized = minimized;
+        let away = minimized || self.hidden;
+        self.attentive = focused && !away;
+        self.away = away;
+        // Quem saiu da janela desistiu de escolher o atalho.
+        self.capturing &= focused && !away;
+        self.apps_wanted.store(
+            !away && self.account.is_some() && self.screen == Screen::Stream,
+            Ordering::Relaxed,
+        );
+        self.receive(context);
+        // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
+        if self.restarting && context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(preview) = &mut self.preview {
+            preview.step(context);
+        }
+        // O medidor de áudio precisa de atualizações frequentes só durante a transmissão,
+        // e redesenhar disputa a placa de vídeo com o jogo.
+        let wait = match self.stream {
+            Stream::Live(_) if away => IDLE,
+            Stream::Live(_) if focused => LIVE_FOCUSED,
+            Stream::Live(_) => LIVE_BACKGROUND,
+            _ => IDLE,
+        };
+        context.request_repaint_after(wait);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+        self.persist();
+    }
+
+    /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_login();
+        self.presence = None;
+        self.live_list = sidebar::LiveList::default();
+        self.tray = None;
+        self.stream = Stream::Idle;
+        // Fechar antes de reiniciar descarta o download, sem deixar a pasta reservada.
+        self.update_ready = None;
+    }
+}
+
+/// Licenças das bibliotecas usadas, comprimidas na compilação.
+const LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/licenses.txt.gz"));
+
+/// Grava as licenças na pasta de dados e abre no editor de texto.
+fn show_licenses() -> Result<()> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(LICENSES).read_to_end(&mut text)?;
+    let path = keep::config::data_dir()?.join("licencas.txt");
+    std::fs::write(&path, text)?;
+    keep::shell::open_text_file(&path)
+}
+
+fn logo_image() -> egui::ColorImage {
+    let image = image::load_from_memory(include_bytes!("../../assets/logo.png"))
+        .expect("logotipo embutido")
+        .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, &image)
+}
+
+fn describe(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Foto do Discord, reduzida. Só aceita o endereço de imagens do próprio Discord.
+fn download_avatar(url: &str) -> Result<egui::ColorImage> {
+    if !url.starts_with("https://cdn.discordapp.com/") {
+        return Err(anyhow!("endereço de foto inesperado"));
+    }
+    let mut response = keep::server::http_agent().get(url).call()?;
+    if !response.status().is_success() {
+        return Err(anyhow!("o Discord respondeu {}", response.status()));
+    }
+    let bytes = response.body_mut().with_config().limit(AVATAR_LIMIT).read_to_vec()?;
+    let image = image::load_from_memory(&bytes)?.thumbnail(128, 128).to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    #[test]
+    fn embedded_licenses_unpack() {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(super::LICENSES).read_to_string(&mut text).unwrap();
+        assert!(text.contains("opusic-sys"));
+        assert!(text.contains("Xiph.Org"));
+    }
+}

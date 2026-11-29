@@ -1,0 +1,80 @@
+[package]
+name = "keep"
+version = "0.2.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Streamer leve para Keep: escolha a tela e quais apps saem no Ã¡udio."
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+ed25519-dalek = "2"
+bytes = "1"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = { version = "0.4", features = ["std"] }
+opusic-sys = "0.7"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+toml = "1"
+ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
+webrtc = "0.17.3"
+windows-core = "0.62"
+
+[build-dependencies]
+flate2 = "1"
+winresource = "0.1"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# CorreÃ§Ã£o para o Windows; veja vendor/webrtc-ice/KEEP.md.
+[patch.crates-io]
+webrtc-ice = { path = "vendor/webrtc-ice" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
