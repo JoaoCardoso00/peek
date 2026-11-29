@@ -94,6 +94,32 @@ pub fn root_pids(processes: &[Process], exe: &str) -> Vec<u32> {
     roots
 }
 
+/// Das raízes de um programa, aquela cuja árvore contém todas as outras. Um programa pode
+/// se abrir de novo por meio de outro, e a árvore de cima já inclui a de baixo. `None` se
+/// não há raízes ou se há árvores separadas.
+pub fn covering_root(processes: &[Process], roots: &[u32]) -> Option<u32> {
+    let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
+    let descends = |child: u32, from: u32| {
+        let mut seen = HashSet::from([child]);
+        let mut current = by_pid.get(&child);
+        while let Some(parent) = current.and_then(|process| by_pid.get(&process.parent)) {
+            // PIDs reaproveitados podem formar um ciclo.
+            if !seen.insert(parent.pid) {
+                break;
+            }
+            if parent.pid == from {
+                return true;
+            }
+            current = Some(parent);
+        }
+        false
+    };
+    // Num ciclo, cada uma parece descender da outra: nenhuma serve.
+    roots.iter().copied().find(|&top| {
+        roots.iter().all(|&root| root == top || (descends(root, top) && !descends(top, root)))
+    })
+}
+
 /// PIDs com sessão de áudio em qualquer saída ativa, e se estão tocando.
 fn session_pids() -> Result<Vec<(u32, bool)>> {
     let _com = ComGuard::new()?;
@@ -172,6 +198,26 @@ mod tests {
     fn survives_pid_reuse_cycles() {
         let list = [p(5, 6, "a.exe"), p(6, 5, "a.exe")];
         assert!(!root_pids(&list, "a.exe").is_empty());
+    }
+
+    #[test]
+    fn one_tree_covers_a_program_only_when_the_others_are_inside_it() {
+        // 30 foi aberto por um auxiliar de 10; 40 foi aberto à parte.
+        let mut list = vec![
+            p(1, 0, "explorer.exe"),
+            p(10, 1, "app.exe"),
+            p(20, 10, "helper.exe"),
+            p(30, 20, "app.exe"),
+        ];
+        assert_eq!(root_pids(&list, "app.exe"), vec![10, 30]);
+        assert_eq!(covering_root(&list, &[10, 30]), Some(10));
+        list.push(p(40, 1, "app.exe"));
+        assert_eq!(covering_root(&list, &[10, 30, 40]), None);
+        assert_eq!(covering_root(&list, &[40]), Some(40));
+        assert_eq!(covering_root(&list, &[]), None);
+        // Num ciclo não dá para saber quem contém quem.
+        let cycle = [p(5, 6, "a.exe"), p(6, 5, "a.exe")];
+        assert_eq!(covering_root(&cycle, &[5, 6]), None);
     }
 
     #[test]

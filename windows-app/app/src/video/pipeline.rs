@@ -28,6 +28,8 @@ use super::{
 use crate::{com::ComGuard, config::Resolution};
 
 /// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
+/// Quanto a captura e o encoder podem levar para ficar prontos.
+const START_LIMIT: Duration = Duration::from_secs(20);
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 /// Falhas seguidas antes de desistir do encoder da placa.
 const FAILURE_LIMIT: u32 = 3;
@@ -140,11 +142,22 @@ impl VideoPipeline {
                 }
             })?
         };
-        ready_rx
-            .recv_timeout(Duration::from_secs(20))
-            .map_err(|_| anyhow!("o vídeo não iniciou a tempo"))??;
+        wait_until_ready(ready_rx, &stop, START_LIMIT)?;
         Ok(Self { control, stop, thread: Some(thread) })
     }
+}
+
+/// Espera a thread do vídeo dizer que está pronta. Passado o prazo, manda parar: ela
+/// pode estar presa no driver, então não é esperada, e termina assim que ele responder.
+fn wait_until_ready(
+    ready: mpsc::Receiver<Result<()>>,
+    stop: &AtomicBool,
+    limit: Duration,
+) -> Result<()> {
+    ready.recv_timeout(limit).unwrap_or_else(|_| {
+        stop.store(true, Ordering::Release);
+        Err(anyhow!("o vídeo não iniciou a tempo"))
+    })
 }
 
 impl Drop for VideoPipeline {
@@ -364,7 +377,10 @@ fn run(
     let mut source = *lock(&control.source);
     let mut software = false;
     let mut stage = Stage::new(&gpu, source, settings, software, bitrate, control)?;
-    let _ = ready.send(Ok(()));
+    if ready.send(Ok(())).is_err() {
+        // Ninguém ficou esperando: não há para quem enviar vídeo.
+        return Ok(());
+    }
 
     let started = Instant::now();
     let mut next = started;
@@ -460,6 +476,36 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_that_starts_too_late_is_told_to_stop() {
+        let (ready, waiting) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Faz o papel da thread presa na inicialização: só avisa depois do prazo.
+        let (release, released) = mpsc::channel::<()>();
+        let late = std::thread::spawn(move || {
+            released.recv().unwrap();
+            ready.send(Ok(())).is_err()
+        });
+        assert!(wait_until_ready(waiting, &stop, Duration::from_millis(20)).is_err());
+        assert!(stop.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        assert!(late.join().unwrap(), "o aviso atrasado não tem quem receba");
+    }
+
+    #[test]
+    fn a_video_that_starts_in_time_keeps_running() {
+        let (ready, waiting) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        ready.send(Ok(())).unwrap();
+        assert!(wait_until_ready(waiting, &stop, Duration::from_secs(1)).is_ok());
+        assert!(!stop.load(Ordering::Acquire));
+        // Uma falha relatada pela própria thread chega a quem esperava.
+        let (ready, waiting) = mpsc::channel();
+        ready.send(Err(anyhow!("sem encoder"))).unwrap();
+        let error = wait_until_ready(waiting, &stop, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.to_string(), "sem encoder");
+    }
 
     #[test]
     fn a_still_picture_is_encoded_only_to_settle_and_keep_alive() {

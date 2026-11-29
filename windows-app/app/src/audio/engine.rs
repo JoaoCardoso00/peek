@@ -16,7 +16,7 @@ use super::{
     FRAME_DURATION, FRAME_LEN,
     capture::{Capture, CaptureKind, default_device_id},
     mixer::{Gain, soft_clip},
-    sessions::{self, Process},
+    sessions::{self, AudioApp, Process},
 };
 use crate::config::{AudioMode, AudioSelection};
 
@@ -107,37 +107,69 @@ impl Drop for AudioEngine {
     }
 }
 
-/// Quais capturas a seleção atual pede.
-pub fn plan(selection: &AudioSelection, processes: &[Process]) -> HashSet<CaptureKind> {
-    let mut wanted = HashSet::new();
+/// O que capturar e, se algo precisou ficar mudo, o motivo.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub captures: HashSet<CaptureKind>,
+    pub blocked: Option<String>,
+}
+
+/// Quais capturas a seleção atual pede. `processes` é `None` quando o Windows não deixou
+/// listar os programas abertos.
+pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
+    let mut plan = Plan::default();
     match selection.mode {
         AudioMode::Apps => {
             for exe in &selection.apps {
-                wanted.extend(
-                    sessions::root_pids(processes, exe)
+                plan.captures.extend(
+                    sessions::root_pids(processes.unwrap_or_default(), exe)
                         .into_iter()
                         .take(MAX_ROOTS)
                         .map(CaptureKind::Process),
                 );
             }
         }
-        AudioMode::SystemExcept => {
-            let excluded = selection
-                .except
-                .as_deref()
-                .and_then(|exe| sessions::root_pids(processes, exe).first().copied());
-            // Com o app fechado não há o que excluir.
-            wanted.insert(excluded.map_or(CaptureKind::System, CaptureKind::AllExcept));
-        }
+        AudioMode::SystemExcept => match except(selection.except.as_deref(), processes) {
+            Ok(kind) => {
+                plan.captures.insert(kind);
+            }
+            Err(reason) => plan.blocked = Some(reason),
+        },
         AudioMode::System => {
-            wanted.insert(CaptureKind::System);
+            plan.captures.insert(CaptureKind::System);
         }
         AudioMode::Off => {}
     }
     if selection.microphone {
-        wanted.insert(CaptureKind::Microphone);
+        plan.captures.insert(CaptureKind::Microphone);
     }
-    wanted
+    plan
+}
+
+/// A captura de "tudo, menos um app". Sem garantia de que o app fica de fora, o som do
+/// computador não é capturado: é melhor ficar mudo que transmitir o que deveria ficar fora.
+fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKind, String> {
+    let Some(exe) = exe else {
+        return Ok(CaptureKind::System);
+    };
+    let Some(processes) = processes else {
+        return Err("Não foi possível conferir os programas abertos. O som do computador está \
+                    desligado para não transmitir o app deixado de fora."
+            .to_owned());
+    };
+    let roots = sessions::root_pids(processes, exe);
+    // Com o app fechado não há o que excluir.
+    if roots.is_empty() {
+        return Ok(CaptureKind::System);
+    }
+    // O Windows deixa de fora uma única árvore de processos.
+    sessions::covering_root(processes, &roots).map(CaptureKind::AllExcept).ok_or_else(|| {
+        format!(
+            "{} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O som do \
+             computador está desligado; feche as outras cópias para ele voltar.",
+            AudioApp::display_name(exe)
+        )
+    })
 }
 
 /// Listar os processos é a parte cara da verificação; só os modos por app precisam.
@@ -169,14 +201,13 @@ fn manage(
         };
         if let Some(current) = changed {
             let processes = if needs_processes(&current) {
-                sessions::processes().unwrap_or_else(|error| {
-                    log::warn!("não foi possível listar processos: {error:#}");
-                    Vec::new()
-                })
+                sessions::processes()
+                    .inspect_err(|error| log::warn!("não foi possível listar processos: {error:#}"))
+                    .ok()
             } else {
-                Vec::new()
+                Some(Vec::new())
             };
-            let wanted = plan(&current, &processes);
+            let Plan { captures: wanted, blocked } = plan(&current, processes.as_deref());
             captures.retain(|kind, capture| {
                 wanted.contains(kind)
                     && capture.is_alive()
@@ -202,7 +233,8 @@ fn manage(
                     }
                 }
             }
-            *problem.lock().unwrap_or_else(|e| e.into_inner()) = failure;
+            // O motivo de ficar mudo pesa mais que uma falha em outra fonte.
+            *problem.lock().unwrap_or_else(|e| e.into_inner()) = blocked.or(failure);
             *sources.lock().unwrap_or_else(|e| e.into_inner()) =
                 captures.values().map(|c| c.buffer.clone()).collect();
             applied = Some(current);
@@ -230,7 +262,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            plan(&selection, &processes()),
+            plan(&selection, Some(&processes())).captures,
             HashSet::from([CaptureKind::Process(10), CaptureKind::Microphone])
         );
     }
@@ -242,9 +274,32 @@ mod tests {
             except: Some("discord.exe".into()),
             ..Default::default()
         };
-        assert_eq!(plan(&selection, &processes()), HashSet::from([CaptureKind::AllExcept(20)]));
+        let captured = |selection: &AudioSelection| plan(selection, Some(&processes())).captures;
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::AllExcept(20)]));
         selection.except = Some("closed.exe".into());
-        assert_eq!(plan(&selection, &processes()), HashSet::from([CaptureKind::System]));
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::System]));
+    }
+
+    #[test]
+    fn mutes_the_computer_when_the_excluded_app_cannot_be_left_out() {
+        let selection = AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some("discord.exe".into()),
+            microphone: true,
+            ..Default::default()
+        };
+        // Uma segunda cópia, aberta à parte: nada do computador pode ser capturado.
+        let mut twice = processes();
+        twice.push(Process { pid: 30, parent: 1, exe: "discord.exe".into() });
+        for list in [Some(twice.as_slice()), None] {
+            let plan = plan(&selection, list);
+            // O microfone não depende disso.
+            assert_eq!(plan.captures, HashSet::from([CaptureKind::Microphone]));
+            assert!(plan.blocked.is_some());
+        }
+        let reason = plan(&selection, Some(&twice)).blocked.unwrap();
+        assert!(reason.starts_with("Discord está aberto mais de uma vez"), "{reason}");
+        assert_eq!(plan(&selection, Some(&processes())).blocked, None);
     }
 
     #[test]
@@ -264,6 +319,6 @@ mod tests {
     #[test]
     fn off_captures_nothing() {
         let selection = AudioSelection { mode: AudioMode::Off, ..Default::default() };
-        assert!(plan(&selection, &processes()).is_empty());
+        assert_eq!(plan(&selection, Some(&processes())), Plan::default());
     }
 }
