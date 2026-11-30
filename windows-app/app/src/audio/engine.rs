@@ -208,6 +208,17 @@ fn needs_processes(selection: &AudioSelection) -> bool {
     }
 }
 
+/// Se as capturas precisam ser refeitas por causa de uma mudança na escolha. O volume é
+/// aplicado direto na mistura: arrastá-lo não pode listar os programas de novo.
+fn captures_changed(applied: Option<&AudioSelection>, current: &AudioSelection) -> bool {
+    applied.is_none_or(|applied| {
+        // Desmontada campo a campo: um campo novo obriga a decidir aqui.
+        let AudioSelection { mode, apps, except, microphone, volume: _ } = current;
+        (mode, apps, except, microphone)
+            != (&applied.mode, &applied.apps, &applied.except, &applied.microphone)
+    })
+}
+
 fn manage(
     selection: &SharedSelection,
     sources: &Sources,
@@ -225,7 +236,7 @@ fn manage(
         let changed = {
             let current = selection.lock().unwrap_or_else(|e| e.into_inner());
             volume.store(current.volume, Ordering::Relaxed);
-            (applied.as_ref() != Some(&*current) || scanned.elapsed() >= RESCAN)
+            (captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= RESCAN)
                 .then(|| current.clone())
         };
         if let Some(current) = changed {
@@ -399,6 +410,25 @@ mod tests {
         assert!(needs_processes(&selection));
         selection.mode = AudioMode::System;
         assert!(!needs_processes(&selection));
+    }
+
+    #[test]
+    fn changing_only_the_volume_keeps_the_captures() {
+        let applied = AudioSelection::default();
+        let changed = |change: fn(&mut AudioSelection)| {
+            let mut current = applied.clone();
+            change(&mut current);
+            captures_changed(Some(&applied), &current)
+        };
+        assert!(captures_changed(None, &applied), "a primeira vez sempre captura");
+        assert!(!changed(|_| {}));
+        assert!(!changed(|selection| selection.volume = 250));
+        assert!(changed(|selection| selection.mode = AudioMode::System));
+        assert!(changed(|selection| selection.microphone = true));
+        assert!(changed(|selection| selection.except = Some("discord.exe".into())));
+        assert!(changed(|selection| {
+            selection.apps.insert("game.exe".into());
+        }));
     }
 
     #[test]

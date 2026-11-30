@@ -166,9 +166,8 @@ pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
     shell::open_url(&url)?;
 
     let code = wait_for_code(&listener, &state, cancel)?;
-    let account = Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None);
-    account.save()?;
-    Ok(account)
+    // Quem chamou grava a sessão, depois de conferir que o login não foi cancelado.
+    Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None))
 }
 
 /// Só endereços do próprio computador são aceitos como retorno.

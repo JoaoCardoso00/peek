@@ -33,6 +33,7 @@ use keep::{
     tray::{self, Tray},
     update::{self, Release},
     video::{
+        pipeline::SWITCH_FAILED,
         pipeline::VideoSettings,
         sources::{self, Source, SourceId},
     },
@@ -50,6 +51,9 @@ const UPDATE_DELAY: Duration = Duration::from_secs(10);
 const LIVE_FOCUSED: Duration = Duration::from_millis(100);
 const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
+/// Espera entre tentativas de gravar as configurações depois de uma falha.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
+const SAVE_FAILED: &str = "Não foi possível salvar as configurações. O Keep vai tentar de novo.";
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
 const USAGE_REFRESH: Duration = Duration::from_secs(60);
@@ -58,7 +62,8 @@ const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
 enum Event {
     PerAppSupport(bool),
     Apps(Vec<sessions::AudioApp>),
-    Login(Result<Account>),
+    /// O resultado e a tentativa a que ele pertence.
+    Login(Arc<AtomicBool>, Result<Account>),
     Avatar(egui::ColorImage),
     Started(Result<Box<Session>>, Box<Account>),
     Stopped,
@@ -123,6 +128,10 @@ pub struct KeepApp {
     screen: Screen,
     config: Config,
     saved: Config,
+    /// Quando a gravação das configurações falhou pela última vez.
+    save_failed: Option<Instant>,
+    /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
+    save_warning: bool,
     server_input: String,
     account: Option<Account>,
     avatar: Option<egui::TextureHandle>,
@@ -133,6 +142,10 @@ pub struct KeepApp {
     monitors: Vec<Source>,
     windows: Vec<Source>,
     source: Option<SourceId>,
+    /// O formato esticado já enviado à transmissão em andamento.
+    live_stretch: bool,
+    /// Quantas trocas que falharam a tela já acompanhou.
+    rejected_seen: u32,
     apps: Vec<sessions::AudioApp>,
     selection: SharedSelection,
     per_app: bool,
@@ -211,6 +224,8 @@ impl KeepApp {
             events,
             screen: Screen::Stream,
             saved: config.clone(),
+            save_failed: None,
+            save_warning: false,
             server_input: config.server_url.clone(),
             selection: Arc::new(Mutex::new(config.audio.clone())),
             config,
@@ -221,6 +236,8 @@ impl KeepApp {
             monitors: Vec::new(),
             windows: Vec::new(),
             source: None,
+            live_stretch: false,
+            rejected_seen: 0,
             apps: Vec::new(),
             per_app: true,
             apps_wanted: Arc::default(),
@@ -379,6 +396,16 @@ impl KeepApp {
         })
     }
 
+    /// Nome da janela selecionada, se o Windows não a lista agora (minimizada ou
+    /// escondida), embora ela continue na lista do Keep.
+    fn unlisted_source(&self) -> Option<String> {
+        let id = self.source.filter(|id| matches!(id, SourceId::Window(_)))?;
+        if sources::windows().iter().any(|window| window.id == id) {
+            return None;
+        }
+        self.windows.iter().find(|window| window.id == id).map(|window| window.title.clone())
+    }
+
     /// Guarda uma escolha feita na lista.
     fn remember_source(&mut self) {
         if let Some(id) = self.source {
@@ -446,7 +473,7 @@ impl KeepApp {
                 }
                 self.refresh_sources();
                 // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
-                if let Some(name) = self.missing_source() {
+                if let Some(name) = self.missing_source().or_else(|| self.unlisted_source()) {
                     self.fail(format!(
                         "“{name}” não está disponível. Abra-a ou escolha outra no Keep."
                     ));
@@ -555,7 +582,13 @@ impl KeepApp {
 
     fn refresh_sources(&mut self) {
         self.monitors = sources::monitors();
-        self.windows = sources::windows();
+        // O Windows não lista janelas minimizadas nem escondidas. A escolhida continua na
+        // lista enquanto existir, e durante a transmissão também as minimizadas, entre as
+        // quais pode estar a do ar: sem isso a escolha cairia sozinha no monitor.
+        let (live, selected) = (!matches!(self.stream, Stream::Idle), self.source);
+        self.windows = merge_windows(sources::windows(), &self.windows, |id| {
+            (selected == Some(id) && !id.is_gone()) || (live && id.is_minimized())
+        });
         // Fora da transmissão, a escolha lembrada volta assim que aparecer.
         if matches!(self.stream, Stream::Idle)
             && !self.source_matches_choice()
@@ -565,7 +598,9 @@ impl KeepApp {
             self.source = Some(found);
         }
         let known = |id| self.monitors.iter().chain(&self.windows).any(|s| s.id == id);
-        if !self.source.is_some_and(known) {
+        // Durante a transmissão a escolha não muda sozinha: a tela passaria a mostrar
+        // algo que não está no ar.
+        if matches!(self.stream, Stream::Idle) && !self.source.is_some_and(known) {
             self.source = self.monitors.first().map(|s| s.id);
         }
     }
@@ -595,9 +630,7 @@ impl KeepApp {
         self.login = Some(cancel.clone());
         self.mailbox.spawn("login", move |mailbox| {
             let result = account::login(&server, &cancel);
-            if !cancel.load(Ordering::Acquire) {
-                mailbox.post(Event::Login(result));
-            }
+            mailbox.post(Event::Login(cancel, result));
         });
     }
 
@@ -656,6 +689,8 @@ impl KeepApp {
     }
 
     fn stop_stream(&mut self) {
+        // Uma troca que falhou há instantes ainda precisa ser desfeita na tela.
+        self.sync_choice();
         if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
             // Encerrar espera a sala ser avisada; fora da thread da janela.
             self.mailbox.spawn("stop", move |mailbox| {
@@ -706,16 +741,17 @@ impl KeepApp {
                         self.usage = Some((Instant::now(), result.map_err(describe)));
                     }
                 }
-                Event::Login(result) => {
-                    self.login = None;
-                    match result {
-                        Ok(account) => {
+                Event::Login(attempt, result) => {
+                    match finish_login(&mut self.login, &attempt, result, Account::save) {
+                        Some(Ok(account)) => {
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();
                             context.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
-                        Err(error) => self.error = Some(capitalize(&format!("{error:#}"))),
+                        Some(Err(error)) => self.error = Some(capitalize(&format!("{error:#}"))),
+                        // Cancelado: nada é gravado nem mostrado.
+                        None => {}
                     }
                 }
                 Event::Avatar(image) => {
@@ -729,12 +765,21 @@ impl KeepApp {
                         Ok(session) => {
                             context.copy_text(session.link.clone());
                             self.link_copied = true;
+                            // O que foi escolhido enquanto a transmissão era preparada.
+                            if let Some(source) = self.source {
+                                session.set_source(source);
+                            }
+                            session.set_stretch(self.config.stretch);
+                            self.live_stretch = self.config.stretch;
+                            self.rejected_seen = 0;
                             self.stream = Stream::Live(session);
                             self.notify("Transmissão iniciada. O link foi copiado.");
                         }
                         Err(error) => {
                             log::error!("a transmissão não iniciou: {error:#}");
                             self.stream = Stream::Idle;
+                            // A janela escolhida durante a preparação pode ter sido fechada.
+                            self.refresh_sources();
                             if error.downcast_ref::<Unauthorized>().is_some() {
                                 self.log_out();
                             }
@@ -744,6 +789,8 @@ impl KeepApp {
                 }
                 Event::Stopped => {
                     self.stream = Stream::Idle;
+                    // A janela escolhida pode ter sido fechada durante a transmissão.
+                    self.refresh_sources();
                     // Se parou sozinha, o motivo já foi avisado.
                     if self.error.is_none() {
                         self.notify("Transmissão encerrada.");
@@ -802,6 +849,7 @@ impl KeepApp {
             self.fail(reason);
             self.stop_stream();
         }
+        self.sync_choice();
         self.sync_presence();
         self.sync_tray();
         self.sync_lives(self.away);
@@ -833,6 +881,30 @@ impl KeepApp {
         self.update_status = "Não foi possível atualizar.".into();
         self.error = Some(capitalize(&format!("{error:#}")));
     }
+    /// Desfaz na tela uma troca de fonte ou formato que não deu certo, e avisa.
+    fn sync_choice(&mut self) {
+        let Stream::Live(session) = &self.stream else {
+            return;
+        };
+        let rejected = session.rejected_switches();
+        let requested = session.video_choice();
+        let shown = self.source;
+        let choice = Choice { source: &mut self.source, stretch: &mut self.config.stretch };
+        if !follow_rejected_switch(&mut self.rejected_seen, rejected, requested, choice) {
+            return;
+        }
+        self.live_stretch = self.config.stretch;
+        // Lembra a fonte que ficou no ar; se ela já foi fechada, a lembrança não muda.
+        // Quando só o formato falhou, a janela lembrada continua a mesma.
+        if self.source != shown
+            && let Some(saved) =
+                self.source.and_then(|id| sources::describe(id, &self.monitors, &self.windows))
+        {
+            self.config.source = Some(saved);
+        }
+        self.notify(SWITCH_FAILED);
+    }
+
     /// O status do Discord existe só com a transmissão no ar e a opção ligada.
     fn sync_presence(&mut self) {
         let activity = match &self.stream {
@@ -872,21 +944,39 @@ impl KeepApp {
 
     /// Leva mudanças da tela para o disco e para a transmissão em andamento.
     fn persist(&mut self) {
-        if let Stream::Live(session) = &self.stream {
+        // Só quando muda: repetir desfaria a volta de uma troca que falhou.
+        if let Stream::Live(session) = &self.stream
+            && self.config.stretch != self.live_stretch
+        {
             session.set_stretch(self.config.stretch);
+            self.live_stretch = self.config.stretch;
         }
-        if self.config.audio != self.saved.audio {
-            *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = self.config.audio.clone();
-        }
-        if self.config != self.saved {
-            #[cfg(debug_assertions)]
-            if self.preview.is_some() {
-                return;
+        {
+            let mut selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
+            if *selection != self.config.audio {
+                *selection = self.config.audio.clone();
             }
-            if let Err(error) = self.config.save() {
+        }
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        let already_failing = self.save_failed.is_some();
+        let result = save_changes(
+            &self.config,
+            &mut self.saved,
+            &mut self.save_failed,
+            Instant::now(),
+            Config::save,
+        );
+        match result {
+            // Avisa uma vez: quem fechar o aviso não o recebe de novo a cada tentativa.
+            Some(Err(error)) if !already_failing => {
                 log::warn!("{error:#}");
+                self.save_warning = true;
             }
-            self.saved = self.config.clone();
+            Some(Ok(())) => self.save_warning = false,
+            _ => {}
         }
     }
 }
@@ -917,6 +1007,9 @@ impl eframe::App for KeepApp {
             Ordering::Relaxed,
         );
         self.receive(context);
+        // Também aqui: com a janela escondida `ui` não roda, e uma gravação que falhou
+        // precisa ser tentada de novo.
+        self.persist();
         // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
         if self.restarting && context.input(|i| i.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -943,6 +1036,10 @@ impl eframe::App for KeepApp {
 
     /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Última tentativa, sem esperar o intervalo e sem gravar uma troca que falhou.
+        self.sync_choice();
+        self.save_failed = None;
+        self.persist();
         self.cancel_login();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
@@ -976,6 +1073,85 @@ impl SupportProbe {
         self.answer = found;
         found
     }
+}
+
+/// A lista nova de janelas, mais as que já estavam nela e `keep` manda manter.
+fn merge_windows(
+    mut found: Vec<Source>,
+    before: &[Source],
+    keep: impl Fn(SourceId) -> bool,
+) -> Vec<Source> {
+    let missing: Vec<Source> = before
+        .iter()
+        .filter(|old| !found.iter().any(|new| new.id == old.id) && keep(old.id))
+        .cloned()
+        .collect();
+    found.extend(missing);
+    found
+}
+
+/// O que a tela mostra como escolhido enquanto a transmissão está no ar.
+struct Choice<'a> {
+    source: &'a mut Option<SourceId>,
+    stretch: &'a mut bool,
+}
+
+/// Depois de uma troca que falhou, a tela volta a mostrar o que o vídeo está pedindo, que
+/// é o que está no ar. `true` uma vez por falha.
+fn follow_rejected_switch(
+    seen: &mut u32,
+    rejected: u32,
+    requested: (SourceId, bool),
+    choice: Choice,
+) -> bool {
+    if *seen == rejected {
+        return false;
+    }
+    *seen = rejected;
+    (*choice.source, *choice.stretch) = (Some(requested.0), requested.1);
+    true
+}
+
+/// Conclui um login: só a tentativa em andamento grava a sessão. Roda na thread da
+/// janela, a mesma do botão Cancelar, então um cancelamento não passa despercebido.
+/// `None` quando a resposta é de uma tentativa cancelada.
+fn finish_login<A>(
+    current: &mut Option<Arc<AtomicBool>>,
+    attempt: &Arc<AtomicBool>,
+    result: Result<A>,
+    save: impl FnOnce(&A) -> Result<()>,
+) -> Option<Result<A>> {
+    current.as_ref().filter(|waiting| Arc::ptr_eq(waiting, attempt))?;
+    *current = None;
+    Some(result.and_then(|account| save(&account).map(|()| account)))
+}
+
+/// Grava as configurações que mudaram. `saved` só avança quando a gravação dá certo; uma
+/// falha é tentada de novo depois de `SAVE_RETRY`, porque isto roda a cada redesenho.
+/// `None` quando nada foi decidido nesta vez.
+fn save_changes(
+    config: &Config,
+    saved: &mut Config,
+    failed_at: &mut Option<Instant>,
+    now: Instant,
+    save: impl FnOnce(&Config) -> Result<()>,
+) -> Option<Result<()>> {
+    if config == saved {
+        // A mudança que não pôde ser gravada foi desfeita: não resta nada pendente.
+        return failed_at.take().map(|_| Ok(()));
+    }
+    if failed_at.is_some_and(|at| now.duration_since(at) < SAVE_RETRY) {
+        return None;
+    }
+    let result = save(config);
+    match &result {
+        Ok(()) => {
+            *saved = config.clone();
+            *failed_at = None;
+        }
+        Err(_) => *failed_at = Some(now),
+    }
+    Some(result)
 }
 
 /// O aviso, só na vez em que ele aparece ou muda.
@@ -1039,7 +1215,115 @@ fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 mod tests {
     use std::io::Read;
 
-    use super::{SupportProbe, newly_shown};
+    use super::{
+        Choice, SAVE_RETRY, SupportProbe, finish_login, follow_rejected_switch, merge_windows,
+        newly_shown, save_changes,
+    };
+    use keep::{
+        config::Config,
+        video::sources::{Source, SourceId},
+    };
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_window_that_was_only_minimized_stays_in_the_list() {
+        let window = |id: isize| Source {
+            id: SourceId::Window(id),
+            title: format!("janela {id}"),
+            app: String::new(),
+        };
+        let ids = |list: Vec<Source>| list.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let before = [window(1), window(2), window(3)];
+        // O Windows deixa de listar a 1 (minimizada) e a 2 (fechada).
+        let minimized = |id| id == SourceId::Window(1);
+        let merged = merge_windows(vec![window(3), window(4)], &before, minimized);
+        assert_eq!(ids(merged), [3, 4, 1].map(SourceId::Window));
+        // Uma janela que voltou à lista não aparece duas vezes.
+        let merged = merge_windows(vec![window(1)], &before, minimized);
+        assert_eq!(ids(merged), [SourceId::Window(1)]);
+    }
+
+    #[test]
+    fn settings_that_failed_to_save_are_tried_again_after_a_while() {
+        let start = Instant::now();
+        let mut saved = Config::default();
+        let config = Config { fps: 30, ..Config::default() };
+        let mut failed_at = None;
+        let disk_full = |_: &Config| -> anyhow::Result<()> { anyhow::bail!("disco cheio") };
+        let too_soon = |_: &Config| -> anyhow::Result<()> { panic!("tentou cedo demais") };
+
+        let first = save_changes(&config, &mut saved, &mut failed_at, start, disk_full);
+        assert!(first.unwrap().is_err());
+        assert_ne!(saved, config, "não está salvo");
+        // A janela se redesenha várias vezes por segundo.
+        let soon = start + SAVE_RETRY - Duration::from_millis(1);
+        assert!(save_changes(&config, &mut saved, &mut failed_at, soon, too_soon).is_none());
+        let later = start + SAVE_RETRY;
+        let again = save_changes(&config, &mut saved, &mut failed_at, later, |_| Ok(()));
+        assert!(again.unwrap().is_ok());
+        assert_eq!((&saved, failed_at), (&config, None));
+        assert!(save_changes(&config, &mut saved, &mut failed_at, later, too_soon).is_none());
+    }
+
+    #[test]
+    fn undoing_a_change_that_could_not_be_saved_settles_it() {
+        let start = Instant::now();
+        let mut saved = Config::default();
+        let mut failed_at = Some(start);
+        let nothing_to_write =
+            |_: &Config| -> anyhow::Result<()> { panic!("não há o que gravar") };
+        let config = Config::default();
+        let done = save_changes(&config, &mut saved, &mut failed_at, start, nothing_to_write);
+        assert!(done.unwrap().is_ok());
+        assert_eq!(failed_at, None);
+    }
+
+    #[test]
+    fn only_the_login_still_waited_for_saves_the_session() {
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let must_not_save = |_: &u8| -> anyhow::Result<()> { panic!("gravou a sessão") };
+
+        // Cancelado enquanto o código era trocado.
+        let mut current = None;
+        assert!(finish_login(&mut current, &first, Ok(1u8), must_not_save).is_none());
+        // Cancelado e tentado de novo: a resposta antiga não encerra a tentativa nova.
+        let mut current = Some(second.clone());
+        assert!(finish_login(&mut current, &first, Ok(1u8), must_not_save).is_none());
+        assert!(current.is_some());
+
+        let mut saved = None;
+        let done = finish_login(&mut current, &second, Ok(2u8), |account| {
+            saved = Some(*account);
+            Ok(())
+        });
+        assert_eq!((done.unwrap().unwrap(), saved, current.is_none()), (2, Some(2), true));
+
+        // Falha ao gravar é um erro do login, não uma conta pela metade.
+        let mut current = Some(first.clone());
+        let done = finish_login(&mut current, &first, Ok(3u8), |_| anyhow::bail!("disco"));
+        assert!(done.unwrap().is_err());
+    }
+
+    #[test]
+    fn the_screen_goes_back_to_what_is_on_air_after_a_failed_switch() {
+        let (old, new) = (SourceId::Monitor(1), SourceId::Window(2));
+        let (mut seen, mut source, mut stretch) = (0, Some(new), true);
+        let choice = Choice { source: &mut source, stretch: &mut stretch };
+        assert!(!follow_rejected_switch(&mut seen, 0, (old, false), choice));
+        assert_eq!((source, stretch), (Some(new), true), "sem falha, nada muda");
+        let choice = Choice { source: &mut source, stretch: &mut stretch };
+        assert!(follow_rejected_switch(&mut seen, 1, (old, false), choice));
+        assert_eq!((source, stretch, seen), (Some(old), false, 1));
+        // Cada falha vale uma vez: uma escolha nova não é desfeita pela anterior.
+        source = Some(new);
+        let choice = Choice { source: &mut source, stretch: &mut stretch };
+        assert!(!follow_rejected_switch(&mut seen, 1, (old, false), choice));
+        assert_eq!(source, Some(new));
+    }
 
     #[test]
     fn the_interface_library_is_built_with_the_system_clipboard() {

@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -169,7 +170,7 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let path = data_dir()?.join("config.toml");
-        fs::write(&path, toml::to_string_pretty(self)?)
+        replace_file(&path, toml::to_string_pretty(self)?.as_bytes())
             .with_context(|| format!("não foi possível salvar {}", path.display()))
     }
 
@@ -181,6 +182,23 @@ impl Config {
             self.server_url = BUILD_SERVER_URL.unwrap_or_default().to_owned();
         }
     }
+}
+
+/// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
+/// interrupção no meio deixa o conteúdo antigo inteiro.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // O número do processo evita que duas cópias abertas usem o mesmo arquivo.
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 /// Onde ficam configuração, sessão e registro (`%APPDATA%\Keep`), criada se não existir.
@@ -223,6 +241,29 @@ mod tests {
         fs::write(root.join("a"), [0; 10]).unwrap();
         fs::write(root.join("sub").join("b"), [0; 5]).unwrap();
         assert_eq!(dir_size(&root), 15);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_is_replaced_whole_and_never_rewritten_in_place() {
+        let root = std::env::temp_dir().join(format!("keep-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (path, old) = (root.join("config.toml"), root.join("antigo"));
+        replace_file(&path, b"primeiro").unwrap();
+        // Um segundo nome para o mesmo conteúdo: gravar por cima mudaria os dois, e uma
+        // interrupção no meio deixaria o arquivo pela metade.
+        fs::hard_link(&path, &old).unwrap();
+        replace_file(&path, b"segundo").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"segundo");
+        assert_eq!(fs::read(&old).unwrap(), b"primeiro");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "sobrou arquivo temporário");
+
+        // Sem conseguir trocar, o erro aparece e nada fica para trás.
+        let blocked = root.join("pasta");
+        fs::create_dir_all(blocked.join("ocupada")).unwrap();
+        assert!(replace_file(&blocked, b"x").is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
         let _ = fs::remove_dir_all(&root);
     }
 

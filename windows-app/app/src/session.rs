@@ -159,6 +159,16 @@ impl Session {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).audio_problem.clone()
     }
 
+    /// Quantas trocas de fonte ou formato falharam.
+    pub fn rejected_switches(&self) -> u32 {
+        self.video.rejected_switches()
+    }
+
+    /// A fonte e o formato que o vídeo está pedindo.
+    pub fn video_choice(&self) -> (SourceId, bool) {
+        self.video.requested()
+    }
+
     /// Liga ou desliga a imagem esticada sem derrubar ninguém.
     pub fn set_stretch(&self, stretch: bool) {
         self.video.set_stretch(stretch);

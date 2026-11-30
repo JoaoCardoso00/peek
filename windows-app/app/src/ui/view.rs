@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align, Button, Layout, ScrollArea, Ui};
 
 use super::{
-    KeepApp, Screen, Stream,
+    KeepApp, SAVE_FAILED, Screen, Stream,
     widgets::{BACKGROUND, RED, SURFACE, card},
 };
 
@@ -84,24 +84,29 @@ impl KeepApp {
                 }
             });
         }
-        if let Some(error) = &self.error {
-            let mut close = false;
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        close = ui.small_button("×").clicked();
-                        ui.with_layout(
-                            Layout::left_to_right(Align::Min).with_main_wrap(true),
-                            |ui| {
-                                ui.colored_label(RED, error);
-                            },
-                        );
-                    });
-                });
-            });
-            if close {
-                self.error = None;
-            }
+        if self.save_warning && dismissible(ui, SAVE_FAILED) {
+            self.save_warning = false;
+        }
+        if let Some(error) = &self.error
+            && dismissible(ui, error)
+        {
+            self.error = None;
         }
     }
+}
+
+/// Um aviso em destaque; `true` quando a pessoa o fecha.
+fn dismissible(ui: &mut Ui, text: &str) -> bool {
+    let mut close = false;
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                close = ui.small_button("×").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
+                    ui.colored_label(RED, text);
+                });
+            });
+        });
+    });
+    close
 }

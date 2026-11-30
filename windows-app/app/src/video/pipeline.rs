@@ -42,6 +42,8 @@ const SETTLE: Duration = Duration::from_millis(250);
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Tempo sem mudar para um tamanho novo da fonte valer.
 const RESIZE_SETTLE: Duration = Duration::from_secs(1);
+pub const SWITCH_FAILED: &str = "Não foi possível mudar a imagem. A anterior continua no ar. Se a \
+     janela estiver minimizada, restaure-a e escolha de novo.";
 const MINIMIZED: &str = "A janela transmitida está minimizada: quem assiste vê a última imagem.";
 const BLACK: &str =
     "A imagem transmitida está preta. Em jogos, use tela cheia em janela (sem bordas).";
@@ -78,6 +80,9 @@ pub struct VideoStatus {
     pub failure: Option<String>,
     /// Situação passageira que faz quem assiste ver uma imagem parada ou preta.
     pub notice: Option<&'static str>,
+    /// A última troca pedida falhou: a imagem anterior continua no ar. Só outra troca
+    /// apaga este aviso.
+    pub switch_problem: Option<&'static str>,
 }
 
 pub struct VideoControl {
@@ -85,22 +90,34 @@ pub struct VideoControl {
     /// Teto temporário de quadros por segundo; 0 usa o configurado.
     pub fps_limit: AtomicU32,
     pub keyframe_wanted: Arc<AtomicBool>,
-    stretch: AtomicBool,
-    source: Mutex<SourceId>,
+    /// A fonte e o formato (esticado ou não) pedidos, sob uma trava só.
+    choice: Mutex<(SourceId, bool)>,
     status: Mutex<VideoStatus>,
+    rejected: AtomicU32,
 }
 
 impl VideoControl {
     pub fn set_source(&self, source: SourceId) {
-        *lock(&self.source) = source;
+        lock(&self.choice).0 = source;
     }
 
     pub fn set_stretch(&self, stretch: bool) {
-        self.stretch.store(stretch, Ordering::Relaxed);
+        lock(&self.choice).1 = stretch;
     }
 
     pub fn status(&self) -> VideoStatus {
         lock(&self.status).clone()
+    }
+
+    /// A fonte e o formato pedidos. Depois de uma troca que falhou, voltam a ser os que
+    /// estão no ar.
+    pub fn requested(&self) -> (SourceId, bool) {
+        *lock(&self.choice)
+    }
+
+    /// Quantas trocas pedidas falharam desde o começo.
+    pub fn rejected_switches(&self) -> u32 {
+        self.rejected.load(Ordering::Acquire)
     }
 }
 
@@ -127,9 +144,9 @@ impl VideoPipeline {
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
-            stretch: AtomicBool::new(settings.stretch),
-            source: Mutex::new(source),
+            choice: Mutex::new((source, settings.stretch)),
             status: Mutex::default(),
+            rejected: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -170,6 +187,36 @@ impl Drop for VideoPipeline {
     }
 }
 
+/// Aplica uma troca de fonte ou formato pedida pela pessoa. Se a nova imagem não abrir, o
+/// pedido volta a ser o que está no ar: a tela nunca pode mostrar uma janela enquanto
+/// outra é transmitida.
+fn switch<S>(
+    control: &VideoControl,
+    stage: &mut S,
+    on_air: &mut (SourceId, bool),
+    wanted: (SourceId, bool),
+    open: impl FnOnce(SourceId, bool) -> Result<S>,
+) {
+    lock(&control.status).switch_problem = None;
+    match open(wanted.0, wanted.1) {
+        Ok(new) => {
+            *stage = new;
+            *on_air = wanted;
+        }
+        Err(error) => {
+            log::warn!("troca de fonte ou formato falhou: {error:#}");
+            let mut choice = lock(&control.choice);
+            // Um pedido mais novo, feito enquanto este falhava, não é desfeito.
+            if *choice != wanted {
+                return;
+            }
+            *choice = *on_air;
+            lock(&control.status).switch_problem = Some(SWITCH_FAILED);
+            control.rejected.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Tudo que depende da fonte e do tamanho do vídeo.
 struct Stage {
     source: SourceId,
@@ -184,6 +231,9 @@ struct Stage {
     latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
     black: Option<BlackWatch>,
+    /// A janela estava minimizada ao abrir, quando o Windows informa um tamanho mínimo: o
+    /// vídeo é refeito depois que ela voltar.
+    opened_minimized: bool,
 }
 
 /// Decide quando vale a pena codificar.
@@ -250,6 +300,7 @@ impl Stage {
         bitrate_kbps: u32,
         control: &VideoControl,
     ) -> Result<Self> {
+        let opened_minimized = source.is_minimized();
         let grabber = Grabber::open(gpu, source)?;
         let format = |bounds: (u32, u32), fps| {
             let (width, height) = video_size(grabber.size(), bounds, settings.stretch);
@@ -298,6 +349,7 @@ impl Stage {
             black: BlackWatch::new(gpu)
                 .inspect_err(|error| log::warn!("sem aviso de tela preta: {error:#}"))
                 .ok(),
+            opened_minimized,
         })
     }
 
@@ -375,9 +427,10 @@ fn run(
     gpu.yield_to_games();
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
-    let mut source = *lock(&control.source);
+    let mut source = control.requested().0;
     let mut recovery = Recovery::default();
     let mut stage = Stage::new(&gpu, source, settings, recovery.software, bitrate, control)?;
+    let mut on_air = (source, settings.stretch);
     if ready.send(Ok(())).is_err() {
         // Ninguém ficou esperando: não há para quem enviar vídeo.
         return Ok(());
@@ -401,22 +454,23 @@ fn run(
             next = now;
         }
 
-        let wanted = *lock(&control.source);
-        let stretch = control.stretch.load(Ordering::Relaxed);
-        if wanted != source || stretch != settings.stretch {
-            source = wanted;
-            settings.stretch = stretch;
-            match Stage::new(&gpu, source, settings, recovery.software, bitrate, control) {
-                Ok(new) => stage = new,
-                Err(error) => {
-                    log::warn!("troca de fonte ou formato falhou: {error:#}");
-                    lock(&control.status).problem =
-                        Some("Não foi possível mudar a imagem. A anterior continua.".to_owned());
+        let wanted = control.requested();
+        if wanted != on_air {
+            let current = on_air.0;
+            switch(control, &mut stage, &mut on_air, wanted, |source, stretch| {
+                // Uma janela minimizada não entrega imagem: a anterior ficaria parada no
+                // ar. A recusa é só aqui, para a recuperação do encoder poder reabri-la.
+                if source != current && source.is_minimized() {
+                    return Err(anyhow!("a janela escolhida está minimizada"));
                 }
-            }
-        } else if settings.stretch
+                let settings = VideoSettings { stretch, ..settings };
+                Stage::new(&gpu, source, settings, recovery.software, bitrate, control)
+            });
+            (source, settings.stretch) = on_air;
+        } else if (settings.stretch || stage.opened_minimized)
             && resized.check(Instant::now(), stage.grabber.size())
-            && stage.can_grow()
+            && (stage.opened_minimized && !stage.source.is_minimized()
+                || settings.stretch && stage.can_grow())
         {
             match Stage::new(&gpu, stage.source, settings, recovery.software, bitrate, control) {
                 Ok(new) => stage = new,
@@ -519,6 +573,65 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn control(source: SourceId) -> VideoControl {
+        VideoControl {
+            bitrate_kbps: AtomicU32::new(4_000),
+            fps_limit: AtomicU32::new(0),
+            keyframe_wanted: Arc::default(),
+            choice: Mutex::new((source, false)),
+            status: Mutex::default(),
+            rejected: AtomicU32::new(0),
+        }
+    }
+
+    const OLD: SourceId = SourceId::Monitor(1);
+    const NEW: SourceId = SourceId::Window(2);
+    const OTHER: SourceId = SourceId::Window(3);
+
+    #[test]
+    fn a_switch_that_fails_puts_the_request_back_to_what_is_on_air() {
+        let control = control(OLD);
+        let (mut stage, mut on_air) = (1, (OLD, false));
+        control.set_source(NEW);
+        control.set_stretch(true);
+        switch(&control, &mut stage, &mut on_air, (NEW, true), |_, _| Err(anyhow!("janela")));
+        assert_eq!((stage, on_air), (1, (OLD, false)));
+        // A tela lê daqui: nunca mostra uma coisa enquanto se transmite outra.
+        assert_eq!(control.requested(), (OLD, false));
+        assert_eq!(control.rejected_switches(), 1);
+        assert_eq!(control.status().switch_problem, Some(SWITCH_FAILED));
+    }
+
+    #[test]
+    fn a_newer_choice_made_while_a_switch_fails_is_kept() {
+        let control = control(OLD);
+        let (mut stage, mut on_air) = (1, (OLD, false));
+        control.set_source(NEW);
+        switch(&control, &mut stage, &mut on_air, (NEW, false), |_, _| {
+            control.set_source(OTHER);
+            Err(anyhow!("janela"))
+        });
+        assert_eq!(control.requested(), (OTHER, false));
+        assert_eq!(on_air, (OLD, false));
+        assert_eq!(control.rejected_switches(), 0);
+    }
+
+    #[test]
+    fn a_switch_that_works_goes_on_air_and_clears_the_warning() {
+        let control = control(OLD);
+        let (mut stage, mut on_air) = (1, (OLD, false));
+        lock(&control.status).switch_problem = Some(SWITCH_FAILED);
+        control.set_source(NEW);
+        switch(&control, &mut stage, &mut on_air, (NEW, false), |source, stretch| {
+            assert_eq!((source, stretch), (NEW, false));
+            Ok(2)
+        });
+        assert_eq!((stage, on_air), (2, (NEW, false)));
+        assert_eq!(control.requested(), (NEW, false));
+        assert_eq!(control.status().switch_problem, None);
+        assert_eq!(control.rejected_switches(), 0);
+    }
 
     #[test]
     fn a_stage_that_cannot_reopen_does_not_end_the_video() {

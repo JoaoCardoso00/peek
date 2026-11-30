@@ -432,10 +432,18 @@ impl Host {
         close_later(removed.and_then(|p| p.pc));
     }
 
+    /// Remove o espectador só se a tentativa `generation` ainda for a atual. Conferir e
+    /// remover sob a mesma trava: entre duas, uma tentativa nova pode entrar no lugar.
     fn remove_if(&self, viewer: &str, generation: u64) {
-        if self.is_current(viewer, generation) {
-            self.remove(viewer);
-        }
+        let removed = {
+            let mut peers = self.lock();
+            if peers.get(viewer).is_some_and(|peer| peer.generation == generation) {
+                peers.remove(viewer)
+            } else {
+                None
+            }
+        };
+        close_later(removed.and_then(|peer| peer.pc));
     }
 
     pub async fn close(&self) {
@@ -709,6 +717,45 @@ mod tests {
         assert_eq!(sdp.matches("a=msid:keep ").count(), 2);
         host.close().await;
         assert_eq!(host.connected(), 0);
+    }
+
+    #[test]
+    fn an_old_attempt_never_removes_the_one_that_replaced_it() {
+        let (outgoing, _incoming) = mpsc::unbounded_channel();
+        let server = Server::new("http://localhost:1").unwrap();
+        let host =
+            Host::new(server, "room01".into(), String::new(), outgoing, Arc::default()).unwrap();
+        let peer = |generation| Peer {
+            generation,
+            pc: None,
+            pending: Vec::new(),
+            answered: false,
+            reports: Arc::default(),
+            relays: HashSet::new(),
+        };
+        // Duas threads largam juntas: uma desiste da tentativa 1, a outra a substitui.
+        const ROUNDS: usize = 500_000;
+        let start = std::sync::Barrier::new(2);
+        let done = std::sync::Barrier::new(2);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    host.remove_if("viewer", 1);
+                    done.wait();
+                }
+            });
+            let mut lost = 0;
+            for _ in 0..ROUNDS {
+                host.lock().insert("viewer".into(), peer(1));
+                start.wait();
+                host.lock().insert("viewer".into(), peer(2));
+                done.wait();
+                lost += usize::from(!host.is_current("viewer", 2));
+            }
+            lost
+        });
+        assert_eq!(lost, 0, "a conexão nova foi removida {lost} vezes");
     }
 
     /// Um par em uso, com o tipo de cada lado; o remoto fica em 203.0.113.9:5000.

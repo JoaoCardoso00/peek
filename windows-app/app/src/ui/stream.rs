@@ -413,6 +413,9 @@ impl KeepApp {
         if !video.hardware && video.width > 0 {
             ui.colored_label(YELLOW, "Sem encoder na placa de vídeo: usando o processador.");
         }
+        if let Some(problem) = video.switch_problem {
+            ui.colored_label(YELLOW, problem);
+        }
         for problem in [&video.problem, &status.audio_problem].into_iter().flatten() {
             ui.colored_label(YELLOW, problem);
         }
