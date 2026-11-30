@@ -35,6 +35,15 @@ impl SourceId {
         matches!(self, Self::Window(handle) if unsafe { IsIconic(hwnd(handle)).as_bool() })
     }
 
+    /// Uma janela aberta que está invisível ou escondida pelo Windows, como em outra área
+    /// de trabalho: não se sabe quando voltará a entregar imagem. Minimizar não conta.
+    pub fn is_hidden(self) -> bool {
+        let Self::Window(handle) = self else {
+            return false;
+        };
+        !self.is_gone() && unsafe { invisible_or_cloaked(hwnd(handle)) }
+    }
+
     pub fn is_gone(self) -> bool {
         match self {
             Self::Window(handle) => unsafe { !IsWindow(Some(hwnd(handle))).as_bool() },
@@ -62,17 +71,29 @@ pub fn describe(id: SourceId, monitors: &[Source], windows: &[Source]) -> Option
 }
 
 /// A tela ou janela lembrada, se estiver disponível. Uma janela com outro título só vale
-/// quando é a única do programa, para não escolher a janela errada.
+/// quando é a única do programa à vista, para não escolher a janela errada.
 pub fn find(saved: &SavedSource, monitors: &[Source], windows: &[Source]) -> Option<SourceId> {
+    find_with(saved, monitors, windows, SourceId::is_minimized)
+}
+
+fn find_with(
+    saved: &SavedSource,
+    monitors: &[Source],
+    windows: &[Source],
+    minimized: impl Fn(SourceId) -> bool,
+) -> Option<SourceId> {
     match saved {
         SavedSource::Monitor { index } => monitors.get(*index).map(|monitor| monitor.id),
         SavedSource::Window { app, title } => {
-            let mut same_app = windows.iter().filter(|w| !app.is_empty() && &w.app == app);
+            let same_app = windows.iter().filter(|w| !app.is_empty() && &w.app == app);
             if let Some(exact) = same_app.clone().find(|w| &w.title == title) {
                 return Some(exact.id);
             }
-            let only = same_app.next()?;
-            same_app.next().is_none().then_some(only.id)
+            // Sem o título, só vale uma janela à vista: uma minimizada seria um palpite
+            // que só apareceria na transmissão depois de restaurada.
+            let mut visible = same_app.filter(|w| !minimized(w.id));
+            let only = visible.next()?;
+            visible.next().is_none().then_some(only.id)
         }
     }
 }
@@ -117,7 +138,7 @@ pub fn monitors() -> Vec<Source> {
         .collect()
 }
 
-/// Janelas visíveis com título, fora as do próprio Keep.
+/// Janelas abertas com título, inclusive as minimizadas, fora as do próprio Keep.
 pub fn windows() -> Vec<Source> {
     unsafe extern "system" fn visit(window: HWND, list: LPARAM) -> BOOL {
         unsafe {
@@ -142,21 +163,29 @@ pub fn windows() -> Vec<Source> {
         .collect()
 }
 
-unsafe fn shareable_title(window: HWND) -> Option<(u32, String)> {
+unsafe fn invisible_or_cloaked(window: HWND) -> bool {
     unsafe {
-        if !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-            || window == GetShellWindow()
-        {
-            return None;
-        }
-        if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
-            return None;
+        if !IsWindowVisible(window).as_bool() {
+            return true;
         }
         // Janelas "ocultas pelo sistema", como apps da loja suspensos.
         let mut cloaked = 0u32;
         let query = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
-        if query.is_ok() && cloaked != 0 {
+        query.is_ok() && cloaked != 0
+    }
+}
+
+/// Se a janela é do tipo que aparece na lista, sem olhar de quem ela é.
+unsafe fn listable(window: HWND) -> bool {
+    unsafe {
+        !(invisible_or_cloaked(window) || window == GetShellWindow())
+            && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+    }
+}
+
+unsafe fn shareable_title(window: HWND) -> Option<(u32, String)> {
+    unsafe {
+        if !listable(window) {
             return None;
         }
         let mut pid = 0;
@@ -198,6 +227,124 @@ mod tests {
             Some(browser),
             "descreve o que foi escolhido"
         );
+    }
+
+    #[test]
+    fn tells_apart_a_minimized_a_hidden_and_a_closed_window() {
+        use windows::{
+            Win32::{
+                Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+                    ShowWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+                },
+            },
+            core::w,
+        };
+
+        // Uma janela de verdade, fora da área visível, fora da barra de tarefas e sem foco.
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("keep-teste"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let id = SourceId::Window(window.0 as isize);
+        let show = |how| {
+            let _ = unsafe { ShowWindow(window, how) };
+        };
+        assert!(id.is_hidden(), "criada sem aparecer");
+        show(SW_SHOWNOACTIVATE);
+        assert!(!id.is_hidden() && !id.is_minimized(), "à vista");
+        show(SW_SHOWMINNOACTIVE);
+        // Minimizada não é escondida: a imagem volta sozinha quando ela é restaurada.
+        assert!(id.is_minimized() && !id.is_hidden(), "minimizada");
+        show(SW_SHOWNOACTIVATE);
+        show(SW_HIDE);
+        assert!(id.is_hidden(), "invisível");
+        show(SW_SHOWNOACTIVATE);
+        // Escondida pelo gerenciador de janelas, como em outra área de trabalho. Alguns
+        // ambientes sem tela não permitem pedir isso.
+        let cloak = BOOL::from(true);
+        let cloaked =
+            unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const cloak).cast(), 4) };
+        if cloaked.is_ok() {
+            assert!(id.is_hidden(), "escondida pelo Windows");
+        }
+        unsafe { DestroyWindow(window) }.unwrap();
+        // Fechada é outra situação, tratada à parte.
+        assert!(id.is_gone() && !id.is_hidden());
+        assert!(!SourceId::Monitor(1).is_hidden() && !SourceId::TestPattern.is_hidden());
+    }
+
+    #[test]
+    fn a_minimized_window_is_listed_and_a_hidden_one_is_not() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, ShowWindow,
+                WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+
+        // Uma janela comum, fora da área visível; minimizada sem tirar o foco de ninguém.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("keep-teste"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let show = |how| {
+            let _ = unsafe { ShowWindow(window, how) };
+        };
+        show(SW_SHOWMINNOACTIVE);
+        let minimized = unsafe { listable(window) };
+        show(SW_HIDE);
+        let hidden = unsafe { listable(window) };
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(minimized, "um jogo minimizado precisa poder ser escolhido");
+        assert!(!hidden);
+    }
+
+    #[test]
+    fn a_minimized_window_is_chosen_only_by_its_exact_title() {
+        let saved = SavedSource::Window { app: "firefox.exe".into(), title: "Video".into() };
+        let pick = |windows: &[Source], minimized: &[isize]| {
+            let is_minimized = |id| minimized.iter().any(|&handle| id == SourceId::Window(handle));
+            find_with(&saved, &[], windows, is_minimized)
+        };
+        let other = [window(1, "firefox.exe", "Banco")];
+        // Sobrou só outra janela do programa, minimizada: não é a que a pessoa escolheu.
+        assert_eq!(pick(&other, &[1]), None);
+        assert_eq!(pick(&other, &[]), Some(SourceId::Window(1)));
+        // Uma minimizada não torna a visível ambígua.
+        let two = [window(1, "firefox.exe", "Banco"), window(2, "firefox.exe", "Email")];
+        assert_eq!(pick(&two, &[1]), Some(SourceId::Window(2)));
+        // Com o título exato, minimizada vale.
+        let exact = [window(3, "firefox.exe", "Video"), window(2, "firefox.exe", "Email")];
+        assert_eq!(pick(&exact, &[3]), Some(SourceId::Window(3)));
     }
 
     #[test]

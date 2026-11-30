@@ -39,6 +39,19 @@ pub struct Picture {
     _frame: Option<FrameGuard>,
 }
 
+impl Picture {
+    /// Uma imagem preta, para mostrar enquanto a fonte não entrega nenhuma.
+    pub fn black(gpu: &Gpu) -> Result<Self> {
+        const SIDE: u32 = 64;
+        let texture = gpu.bgra_texture(SIDE, SIDE)?;
+        let pixels = [0u8; (SIDE * SIDE * 4) as usize];
+        unsafe {
+            gpu.context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), SIDE * 4, 0);
+        }
+        Ok(Self { texture, width: SIDE, height: SIDE, _frame: None })
+    }
+}
+
 /// Devolve o quadro ao Windows.
 struct FrameGuard(Direct3D11CaptureFrame);
 
@@ -237,6 +250,63 @@ impl TestPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_shown_while_waiting_is_black() {
+        use crate::video::convert::Converter;
+        use windows::Win32::Graphics::{
+            Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_USAGE_STAGING,
+            },
+            Dxgi::Common::DXGI_FORMAT_NV12,
+        };
+
+        const WIDTH: u32 = 640;
+        const HEIGHT: u32 = 360;
+        // Alguns servidores sem placa não oferecem dispositivo ou processamento de vídeo:
+        // lá não há o que conferir.
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let Ok(mut converter) = Converter::new(&gpu, WIDTH, HEIGHT, false) else {
+            return;
+        };
+        let Ok(image) = converter.convert(&Picture::black(&gpu).unwrap()) else {
+            return;
+        };
+        let staging = gpu
+            .texture(
+                WIDTH,
+                HEIGHT,
+                DXGI_FORMAT_NV12,
+                D3D11_USAGE_STAGING,
+                0,
+                D3D11_CPU_ACCESS_READ.0 as u32,
+            )
+            .unwrap();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let (mut brightest, mut tint) = (0, 0);
+        unsafe {
+            gpu.context.CopyResource(&staging, &image);
+            gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let pitch = mapped.RowPitch as usize;
+            let data = mapped.pData.cast::<u8>();
+            for row in 0..HEIGHT as usize {
+                let line = std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize);
+                brightest = brightest.max(*line.iter().max().unwrap());
+            }
+            // Depois do brilho vêm as cores, com metade das linhas.
+            for row in HEIGHT as usize..HEIGHT as usize * 3 / 2 {
+                let line = std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize);
+                tint = tint.max(line.iter().map(|value| value.abs_diff(128)).max().unwrap());
+            }
+            gpu.context.Unmap(&staging, 0);
+        }
+        // Na faixa de TV, preto é 16, sem cor (128).
+        assert!(brightest <= 20, "brilho {brightest}");
+        assert!(tint <= 3, "cor {tint}");
+    }
 
     #[test]
     fn asks_for_at_least_two_pictures_per_video_frame() {

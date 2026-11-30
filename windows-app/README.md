@@ -21,7 +21,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 ## Recursos
 
 **Imagem**
-- Monitor ou janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar de tela durante a transmissão.
+- Monitor ou janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar de tela durante a transmissão. Janelas minimizadas aparecem na lista; até você restaurá-las, quem assiste vê uma tela preta.
 - **Esticada (16:9)** para jogos em 4:3 ou 5:4: quem assiste vê a tela cheia, como quem joga.
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
 
@@ -38,7 +38,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 **Discord**
 - Aviso da transmissão em um canal fixo do servidor, que pode ser desligado antes de iniciar.
 - Consumo da retransmissão por live e por quem transmitiu, em Configurações, visível só para o dono do bot.
-- Barra lateral com quem está ao vivo nos seus servidores. O nome aparece ao passar o mouse; o clique abre a transmissão.
+- Barra lateral com quem está ao vivo nos seus servidores. O nome aparece ao passar o mouse; o clique abre a transmissão. Sem ninguém ao vivo, ela mostra um sinal apagado.
 - Status no seu perfil enquanto transmite, com botão **Assistir** opcional.
 - Você pode ficar fora da lista e desligar o status.
 

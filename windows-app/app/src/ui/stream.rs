@@ -12,11 +12,12 @@ use keep::{
 };
 
 use super::{
-    KeepApp, Screen, Stream,
+    KeepApp, Screen, StartWarning, Stream,
     widgets::{
         ACCENT, BACKGROUND, GREEN, Icon, RED, YELLOW, card, heading, help, icon_button, primary,
         section, shorten, watching,
     },
+    window_label,
 };
 
 /// Altura da lista de programas antes de ganhar rolagem própria.
@@ -105,19 +106,21 @@ impl KeepApp {
     fn source_section(&mut self, ui: &mut Ui) {
         section(ui, "Tela", |ui| {
             let previous = self.source;
-            let title = self
-                .monitors
-                .iter()
-                .chain(&self.windows)
-                .find(|s| Some(s.id) == self.source)
-                .map_or("Escolha uma tela", |s| s.title.as_str())
-                .to_owned();
+            let selected = self.source;
+            let monitor = self.monitors.iter().find(|s| Some(s.id) == selected);
+            let window = || self.windows.iter().find(|s| Some(s.id) == selected);
+            let title = monitor
+                .map(|s| s.title.clone())
+                .or_else(|| window().map(|s| window_label(&s.title, s.id.is_minimized())));
+            let title = title.unwrap_or_else(|| "Escolha uma tela".to_owned());
             let mut refresh = false;
             ui.horizontal(|ui| {
                 // Reserva o botão e as margens da própria caixa.
                 let width = (ui.available_width() - 56.0).max(120.0);
                 let combo = ComboBox::from_id_salt("source")
                     .width(width)
+                    // As janelas minimizadas alongam a lista.
+                    .height(360.0)
                     .truncate()
                     .selected_text(title)
                     .show_ui(ui, |ui| {
@@ -132,7 +135,7 @@ impl KeepApp {
                             ui.selectable_value(
                                 &mut self.source,
                                 Some(window.id),
-                                shorten(&window.title, 60),
+                                window_label(&window.title, window.id.is_minimized()),
                             );
                         }
                     });
@@ -357,8 +360,15 @@ impl KeepApp {
                 });
             }
             _ => {
-                let ready = self.source.is_some();
+                let warning = self.selected_window_warning();
+                let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
+                let ready = self.source.is_some() && !blocked;
                 ui.vertical_centered(|ui| {
+                    if let Some(StartWarning::Blocked(text) | StartWarning::NoPictureYet(text)) =
+                        warning
+                    {
+                        ui.colored_label(YELLOW, text);
+                    }
                     ui.checkbox(&mut self.config.announce, "Avisar no chat do Discord");
                 });
                 ui.add_enabled_ui(ready, |ui| {

@@ -104,6 +104,12 @@ impl Converter {
         })
     }
 
+    /// Um quadro preto no tamanho do vídeo.
+    pub fn black(&mut self) -> Result<ID3D11Texture2D> {
+        let black = Picture::black(&self.gpu)?;
+        self.convert(&black)
+    }
+
     pub fn convert(&mut self, picture: &Picture) -> Result<ID3D11Texture2D> {
         let mut description = D3D11_TEXTURE2D_DESC::default();
         unsafe { picture.texture.GetDesc(&mut description) };

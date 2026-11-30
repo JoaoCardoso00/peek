@@ -43,8 +43,13 @@ const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Tempo sem mudar para um tamanho novo da fonte valer.
 const RESIZE_SETTLE: Duration = Duration::from_secs(1);
 pub const SWITCH_FAILED: &str = "Não foi possível mudar a imagem. A anterior continua no ar. Se a \
-     janela estiver minimizada, restaure-a e escolha de novo.";
-const MINIMIZED: &str = "A janela transmitida está minimizada: quem assiste vê a última imagem.";
+     janela estiver escondida (como em outra área de trabalho), traga-a de volta e escolha de novo.";
+const MINIMIZED: &str =
+    "A janela transmitida está minimizada: quem assiste não vê nada novo até você restaurá-la.";
+const WAITING: &str =
+    "A janela transmitida está minimizada: quem assiste vê uma tela preta até você restaurá-la.";
+/// Maior vídeo da tela preta mostrada enquanto se espera uma janela minimizada.
+const WAITING_BOUNDS: (u32, u32) = (1920, 1080);
 const BLACK: &str =
     "A imagem transmitida está preta. Em jogos, use tela cheia em janela (sem bordas).";
 
@@ -231,9 +236,11 @@ struct Stage {
     latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
     black: Option<BlackWatch>,
-    /// A janela estava minimizada ao abrir, quando o Windows informa um tamanho mínimo: o
-    /// vídeo é refeito depois que ela voltar.
+    /// A janela estava minimizada ao abrir, quando o Windows informa um tamanho mínimo e
+    /// não entrega imagem: vai uma tela preta, e o vídeo é refeito depois que ela voltar.
     opened_minimized: bool,
+    /// O que vai no ar é a tela preta da espera.
+    black_on_air: bool,
 }
 
 /// Decide quando vale a pena codificar.
@@ -274,6 +281,16 @@ impl Settled {
         }
         self.since.take_if(|since| now.duration_since(*since) >= RESIZE_SETTLE).is_some()
     }
+
+    /// Como `check`, para um vídeo que ainda espera a janela voltar: enquanto ela está
+    /// minimizada nada conta, e a espera recomeça quando voltar.
+    fn check_restored(&mut self, now: Instant, size: (u32, u32), minimized: bool) -> bool {
+        if minimized {
+            *self = Self::default();
+            return false;
+        }
+        self.check(now, size)
+    }
 }
 
 /// Atende pedidos de quadro completo, sem exagerar.
@@ -303,7 +320,12 @@ impl Stage {
         let opened_minimized = source.is_minimized();
         let grabber = Grabber::open(gpu, source)?;
         let format = |bounds: (u32, u32), fps| {
-            let (width, height) = video_size(grabber.size(), bounds, settings.stretch);
+            let picture = if opened_minimized {
+                (bounds.0.min(WAITING_BOUNDS.0), bounds.1.min(WAITING_BOUNDS.1))
+            } else {
+                grabber.size()
+            };
+            let (width, height) = video_size(picture, bounds, settings.stretch);
             Format { width, height, fps, bitrate_kbps }
         };
         let hardware = (!software && !settings.force_software)
@@ -325,7 +347,9 @@ impl Stage {
                 (Encoder::software(gpu, format)?, format, bounds)
             }
         };
-        let converter = Converter::new(gpu, format.width, format.height, settings.stretch)?;
+        let mut converter = Converter::new(gpu, format.width, format.height, settings.stretch)?;
+        // Quem assiste não fica com a imagem anterior na tela enquanto a janela não volta.
+        let latest = opened_minimized.then(|| converter.black()).transpose()?;
         grabber.limit_rate(format.fps);
         {
             let mut status = lock(&control.status);
@@ -344,7 +368,8 @@ impl Stage {
             fps: format.fps,
             size: (format.width, format.height),
             bounds,
-            latest: None,
+            latest,
+            black_on_air: opened_minimized,
             cadence: Cadence::default(),
             black: BlackWatch::new(gpu)
                 .inspect_err(|error| log::warn!("sem aviso de tela preta: {error:#}"))
@@ -355,7 +380,7 @@ impl Stage {
 
     fn notice(&mut self, now: Instant) -> Option<&'static str> {
         if self.source.is_minimized() {
-            return Some(MINIMIZED);
+            return Some(if self.black_on_air { WAITING } else { MINIMIZED });
         }
         let image = self.latest.as_ref()?;
         self.black.as_mut()?.check(now, image, self.size).then_some(BLACK)
@@ -384,12 +409,22 @@ impl Stage {
         keyframes: &mut KeyframeGate,
         wanted: &AtomicBool,
     ) -> Result<Vec<Packet>> {
+        // Lida mesmo na espera: é por ela que se sabe o tamanho quando a janela volta.
         let changed = match self.grabber.picture()? {
-            Some(picture) => {
+            Some(picture) if !(self.opened_minimized && self.source.is_minimized()) => {
                 self.latest = Some(self.converter.convert(&picture)?);
+                self.black_on_air = false;
                 true
             }
-            None => false,
+            // Minimizada enquanto o vídeo abria: sem isto, nada seria enviado, e a
+            // imagem anterior ficaria na tela de quem assiste.
+            _ if self.latest.is_none() && self.source.is_minimized() => {
+                self.latest = Some(self.converter.black()?);
+                self.opened_minimized = true;
+                self.black_on_air = true;
+                true
+            }
+            _ => false,
         };
         let Some(image) = &self.latest else {
             return Ok(Vec::new());
@@ -458,19 +493,23 @@ fn run(
         if wanted != on_air {
             let current = on_air.0;
             switch(control, &mut stage, &mut on_air, wanted, |source, stretch| {
-                // Uma janela minimizada não entrega imagem: a anterior ficaria parada no
-                // ar. A recusa é só aqui, para a recuperação do encoder poder reabri-la.
-                if source != current && source.is_minimized() {
-                    return Err(anyhow!("a janela escolhida está minimizada"));
+                // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
+                // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
+                // com a tela preta.
+                if source != current && source.is_hidden() {
+                    return Err(anyhow!("a janela escolhida está escondida"));
                 }
                 let settings = VideoSettings { stretch, ..settings };
                 Stage::new(&gpu, source, settings, recovery.software, bitrate, control)
             });
             (source, settings.stretch) = on_air;
         } else if (settings.stretch || stage.opened_minimized)
-            && resized.check(Instant::now(), stage.grabber.size())
-            && (stage.opened_minimized && !stage.source.is_minimized()
-                || settings.stretch && stage.can_grow())
+            && resized.check_restored(
+                Instant::now(),
+                stage.grabber.size(),
+                stage.opened_minimized && stage.source.is_minimized(),
+            )
+            && (stage.opened_minimized || stage.can_grow())
         {
             match Stage::new(&gpu, stage.source, settings, recovery.software, bitrate, control) {
                 Ok(new) => stage = new,
@@ -631,6 +670,25 @@ mod tests {
         assert_eq!(control.requested(), (NEW, false));
         assert_eq!(control.status().switch_problem, None);
         assert_eq!(control.rejected_switches(), 0);
+    }
+
+    #[test]
+    fn a_window_minimized_again_before_settling_is_still_reopened_later() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let settle = RESIZE_SETTLE.as_millis() as u64;
+        let (size, mut settled) = ((1280, 720), Settled::default());
+        // Aberta minimizada, restaurada e minimizada de novo antes de o tamanho valer.
+        assert!(!settled.check_restored(at(0), size, true));
+        assert!(!settled.check_restored(at(100), size, false));
+        assert!(!settled.check_restored(at(200), size, true));
+        // A espera passada não pode ser gasta com a janela minimizada.
+        assert!(!settled.check_restored(at(200 + settle), size, true));
+        // Restaurada de vez, com o mesmo tamanho: a espera recomeça e vale uma vez.
+        let back = 10_000;
+        assert!(!settled.check_restored(at(back), size, false));
+        assert!(settled.check_restored(at(back + settle), size, false));
+        assert!(!settled.check_restored(at(back + 2 * settle), size, false));
     }
 
     #[test]

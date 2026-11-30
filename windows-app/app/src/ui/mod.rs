@@ -384,7 +384,7 @@ impl KeepApp {
         })
     }
 
-    /// Nome da escolha que não está disponível agora.
+    /// Nome da escolha lembrada, se ela não está disponível agora.
     fn missing_source(&self) -> Option<String> {
         let saved = self.config.source.as_ref()?;
         if sources::find(saved, &self.monitors, &self.windows).is_some() {
@@ -396,14 +396,10 @@ impl KeepApp {
         })
     }
 
-    /// Nome da janela selecionada, se o Windows não a lista agora (minimizada ou
-    /// escondida), embora ela continue na lista do Keep.
-    fn unlisted_source(&self) -> Option<String> {
-        let id = self.source.filter(|id| matches!(id, SourceId::Window(_)))?;
-        if sources::windows().iter().any(|window| window.id == id) {
-            return None;
-        }
-        self.windows.iter().find(|window| window.id == id).map(|window| window.title.clone())
+    /// O aviso sobre a janela selecionada, se ela não estiver à vista.
+    fn selected_window_warning(&self) -> Option<StartWarning> {
+        let window = self.windows.iter().find(|window| Some(window.id) == self.source)?;
+        start_warning(&window.title, window.id.is_minimized(), window.id.is_hidden())
     }
 
     /// Guarda uma escolha feita na lista.
@@ -473,10 +469,15 @@ impl KeepApp {
                 }
                 self.refresh_sources();
                 // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
-                if let Some(name) = self.missing_source().or_else(|| self.unlisted_source()) {
+                if let Some(name) = self.missing_source() {
                     self.fail(format!(
                         "“{name}” não está disponível. Abra-a ou escolha outra no Keep."
                     ));
+                    return;
+                }
+                // Minimizada pode iniciar; o aviso da imagem aparece com a transmissão.
+                if let Some(StartWarning::Blocked(reason)) = self.selected_window_warning() {
+                    self.fail(reason);
                     return;
                 }
                 self.start_stream();
@@ -582,12 +583,11 @@ impl KeepApp {
 
     fn refresh_sources(&mut self) {
         self.monitors = sources::monitors();
-        // O Windows não lista janelas minimizadas nem escondidas. A escolhida continua na
-        // lista enquanto existir, e durante a transmissão também as minimizadas, entre as
-        // quais pode estar a do ar: sem isso a escolha cairia sozinha no monitor.
-        let (live, selected) = (!matches!(self.stream, Stream::Idle), self.source);
+        // O Windows não lista janelas escondidas. A escolhida continua na lista enquanto
+        // existir: sem isso a escolha cairia sozinha no monitor.
+        let selected = self.source;
         self.windows = merge_windows(sources::windows(), &self.windows, |id| {
-            (selected == Some(id) && !id.is_gone()) || (live && id.is_minimized())
+            selected == Some(id) && !id.is_gone()
         });
         // Fora da transmissão, a escolha lembrada volta assim que aparecer.
         if matches!(self.stream, Stream::Idle)
@@ -1075,6 +1075,38 @@ impl SupportProbe {
     }
 }
 
+/// O que dizer antes de iniciar sobre a janela escolhida.
+#[derive(Debug, PartialEq, Eq)]
+enum StartWarning {
+    /// Não dá para iniciar.
+    Blocked(String),
+    /// Dá para iniciar, mas ainda não há o que mostrar.
+    NoPictureYet(String),
+}
+
+fn start_warning(title: &str, minimized: bool, hidden: bool) -> Option<StartWarning> {
+    let title = widgets::shorten(title, 40);
+    if hidden {
+        Some(StartWarning::Blocked(format!(
+            "“{title}” está escondida (como em outra área de trabalho). Traga-a de volta para \
+             transmitir."
+        )))
+    } else {
+        minimized.then(|| {
+            StartWarning::NoPictureYet(format!(
+                "“{title}” está minimizada: quem assiste vê uma tela preta até você restaurar a \
+                 janela."
+            ))
+        })
+    }
+}
+
+/// O nome de uma janela na lista.
+fn window_label(title: &str, minimized: bool) -> String {
+    let title = widgets::shorten(title, 60);
+    if minimized { format!("{title} (minimizada)") } else { title }
+}
+
 /// A lista nova de janelas, mais as que já estavam nela e `keep` manda manter.
 fn merge_windows(
     mut found: Vec<Source>,
@@ -1216,8 +1248,8 @@ mod tests {
     use std::io::Read;
 
     use super::{
-        Choice, SAVE_RETRY, SupportProbe, finish_login, follow_rejected_switch, merge_windows,
-        newly_shown, save_changes,
+        Choice, SAVE_RETRY, StartWarning, SupportProbe, finish_login, follow_rejected_switch,
+        merge_windows, newly_shown, save_changes, start_warning, window_label,
     };
     use keep::{
         config::Config,
@@ -1229,7 +1261,43 @@ mod tests {
     };
 
     #[test]
-    fn a_window_that_was_only_minimized_stays_in_the_list() {
+    fn only_a_hidden_window_keeps_a_stream_from_starting() {
+        assert_eq!(start_warning("Jogo", false, false), None);
+        assert_eq!(
+            start_warning("Jogo", true, false),
+            Some(StartWarning::NoPictureYet(
+                "“Jogo” está minimizada: quem assiste vê uma tela preta até você restaurar a \
+                 janela."
+                    .into()
+            ))
+        );
+        let hidden = Some(StartWarning::Blocked(
+            "“Jogo” está escondida (como em outra área de trabalho). Traga-a de volta para \
+             transmitir."
+                .into(),
+        ));
+        assert_eq!(start_warning("Jogo", false, true), hidden);
+        // Minimizada em outra área de trabalho continua escondida.
+        assert_eq!(start_warning("Jogo", true, true), hidden);
+        // Títulos longos são cortados, para o aviso do Windows caber.
+        let Some(StartWarning::Blocked(long)) = start_warning(&"a".repeat(300), false, true) else {
+            panic!("esperava o bloqueio");
+        };
+        assert!(long.chars().count() < 200, "{long}");
+    }
+
+    #[test]
+    fn the_list_says_which_windows_are_minimized() {
+        assert_eq!(window_label("Counter-Strike 2", false), "Counter-Strike 2");
+        assert_eq!(window_label("Counter-Strike 2", true), "Counter-Strike 2 (minimizada)");
+        // O corte do título não pode levar a marca junto.
+        let long = window_label(&"a".repeat(200), true);
+        assert!(long.ends_with("… (minimizada)"), "{long}");
+        assert!(long.chars().count() <= 73, "{long}");
+    }
+
+    #[test]
+    fn a_window_to_keep_stays_in_the_list() {
         let window = |id: isize| Source {
             id: SourceId::Window(id),
             title: format!("janela {id}"),
@@ -1237,12 +1305,12 @@ mod tests {
         };
         let ids = |list: Vec<Source>| list.into_iter().map(|s| s.id).collect::<Vec<_>>();
         let before = [window(1), window(2), window(3)];
-        // O Windows deixa de listar a 1 (minimizada) e a 2 (fechada).
-        let minimized = |id| id == SourceId::Window(1);
-        let merged = merge_windows(vec![window(3), window(4)], &before, minimized);
+        // A lista nova não traz a 1 (escondida) nem a 2 (fechada).
+        let hidden = |id| id == SourceId::Window(1);
+        let merged = merge_windows(vec![window(3), window(4)], &before, hidden);
         assert_eq!(ids(merged), [3, 4, 1].map(SourceId::Window));
         // Uma janela que voltou à lista não aparece duas vezes.
-        let merged = merge_windows(vec![window(1)], &before, minimized);
+        let merged = merge_windows(vec![window(1)], &before, hidden);
         assert_eq!(ids(merged), [SourceId::Window(1)]);
     }
 

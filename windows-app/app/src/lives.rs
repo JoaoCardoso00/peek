@@ -117,8 +117,8 @@ async fn watch(
             Ok(Err(error)) if error.downcast_ref::<Unauthorized>().is_some() => {
                 (error.to_string(), REFUSED_BACKOFF)
             }
-            Ok(Err(error)) => (format!("{error:#}"), backoff),
-            Err(error) => (error.to_string(), backoff),
+            Ok(Err(error)) => (connection_problem(format!("{error:#}")), backoff),
+            Err(error) => (connection_problem(error), backoff),
         };
         log::debug!("lista de lives: {failure}");
         report(Update::Offline(failure));
@@ -132,9 +132,16 @@ enum Refusal {
     Failed(String),
 }
 
+/// O que a pessoa lê quando a causa é técnica; o detalhe, muitas vezes em inglês, vai só
+/// para o registro.
+fn connection_problem(detail: impl std::fmt::Display) -> String {
+    log::warn!("lista de lives: {detail}");
+    "Não foi possível conectar ao servidor Keep.".to_owned()
+}
+
 fn refusal(error: Error) -> Refusal {
     let Error::Http(response) = error else {
-        return Refusal::Failed(error.to_string());
+        return Refusal::Failed(connection_problem(error));
     };
     match response.status().as_u16() {
         401 => Refusal::Refused("Entre com o Discord novamente."),
@@ -146,7 +153,7 @@ fn refusal(error: Error) -> Refusal {
 
 /// Escuta até a conexão cair. `true` se chegou ao menos uma lista.
 async fn connection(url: &str, token: &str, report: &impl Fn(Update)) -> Result<bool, Refusal> {
-    let invalid = |error: String| Refusal::Failed(error);
+    let invalid = |detail: String| Refusal::Failed(connection_problem(detail));
     let mut request = url.into_client_request().map_err(|e| invalid(e.to_string()))?;
     let headers = request.headers_mut();
     let bearer =
@@ -277,6 +284,28 @@ mod tests {
         assert_eq!(lives[0].room_id, "abc");
         drop(watcher);
         host.join().unwrap();
+    }
+
+    #[test]
+    fn an_unreachable_server_is_explained_in_portuguese() {
+        // Porta fechada: o erro da biblioteca de rede é em inglês.
+        let server = Server::new("http://127.0.0.1:9").unwrap();
+        let (updates, received) = mpsc::channel();
+        let account = Account::signed_in_for_test(&server, "segredo");
+        let _watcher = Watcher::start(
+            server,
+            account,
+            move |update| {
+                let _ = updates.send(update);
+            },
+            |_| panic!("a sessão ainda vale"),
+        )
+        .unwrap();
+        let Update::Offline(problem) = received.recv_timeout(Duration::from_secs(30)).unwrap()
+        else {
+            panic!("esperava a falha");
+        };
+        assert_eq!(problem, "Não foi possível conectar ao servidor Keep.");
     }
 
     #[test]
