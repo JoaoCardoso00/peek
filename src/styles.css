@@ -100,6 +100,10 @@ button {
   transform: scale(0.97);
 }
 
+a.btn {
+  text-decoration: none;
+}
+
 .btn:disabled {
   opacity: 0.6;
   cursor: default;
@@ -191,6 +195,37 @@ button {
 .stage[data-state="live"] #video {
   opacity: 1;
   transition: opacity 200ms ease;
+}
+
+/* Turned sideways on an upright phone: the width and height of the screen trade places. */
+.stage.turned {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  height: 100dvw;
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+
+.stage.turned .popover-hud {
+  max-height: calc(100vw - 80px);
+}
+
+/* Zoom for the person watching: the gestures over the video belong to the picture. */
+#video.zoomable {
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.stage:not(.hud-hidden) #video.is-zoomed {
+  cursor: grab;
+}
+
+.stage:not(.hud-hidden) #video.is-zoomed.is-dragging {
+  cursor: grabbing;
 }
 
 .panel {
@@ -323,13 +358,47 @@ button {
   gap: 10px;
 }
 
+.volume-range {
+  position: relative;
+  display: inline-flex;
+}
+
+/* Tick at the middle of the track: 100% */
+.volume-range::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
 .volume-slider {
-  width: 96px;
+  position: relative;
+  width: 128px;
   height: 16px;
-  margin: 0 4px 0 0;
+  margin: 0;
   background: transparent;
   cursor: pointer;
   appearance: none;
+}
+
+.volume-value {
+  min-width: 4ch;
+  margin-left: -2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+.volume-value.is-boosted {
+  color: var(--text);
 }
 
 .volume-slider::-webkit-slider-runnable-track {
@@ -380,7 +449,16 @@ button {
 
 .stage.hud-hidden .hud {
   opacity: 0;
+}
+
+/* Only the controls catch the pointer: the faded area around them still moves the picture. */
+.hud,
+.stage.hud-hidden .hud * {
   pointer-events: none;
+}
+
+.hud > * {
+  pointer-events: auto;
 }
 
 .stage.hud-hidden {
@@ -405,8 +483,15 @@ button {
   text-transform: uppercase;
 }
 
+.hud-left {
+  min-width: 0;
+}
+
 .hud-name {
+  overflow: hidden;
   font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
 }
 
@@ -482,6 +567,112 @@ button {
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 13px;
+}
+
+.popover-you span {
+  white-space: nowrap;
+}
+
+.popover-hud .popover-you input {
+  flex: 1;
+  min-width: 0;
+}
+
+.popover-remember {
+  margin-top: 8px;
+}
+
+/* Choosing a nickname before joining */
+
+.join {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.text-input {
+  width: 100%;
+  max-width: 320px;
+  min-height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.text-input:focus {
+  border-color: var(--blurple);
+  outline: none;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.check input {
+  accent-color: var(--blurple);
+}
+
+.join-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* How the video is reaching this person */
+
+.route {
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: underline dotted;
+  text-underline-offset: 4px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  cursor: help;
+}
+
+.route-note {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* Long pages, such as the privacy notice */
+
+.document {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 16px 48px;
+}
+
+.document article {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.document h1 {
+  font-size: 24px;
+}
+
+.document h2 {
+  margin-top: 28px;
+  font-size: 17px;
+}
+
+.document li {
+  margin-bottom: 8px;
 }
 
 /* Toast */
@@ -596,7 +787,51 @@ button {
   right: 16px;
   bottom: 64px;
   width: 280px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
   transform-origin: bottom right;
+}
+
+/* Audio source picker (start panel and stream settings) */
+
+.panel .setting {
+  width: 100%;
+  max-width: 320px;
+  margin-bottom: 0;
+  align-items: stretch;
+}
+
+.select {
+  width: 100%;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.select:focus {
+  border-color: var(--blurple);
+}
+
+.audio-alert {
+  position: absolute;
+  z-index: 3;
+  top: 16px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  margin: 0;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--red);
+  color: #fff;
+  font-weight: 600;
+  text-align: center;
+  transform: translateX(-50%);
 }
 
 .popover-hud-left {

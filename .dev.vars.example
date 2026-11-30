@@ -2,6 +2,8 @@ DISCORD_APPLICATION_ID=
 DISCORD_PUBLIC_KEY=
 DISCORD_BOT_TOKEN=
 DISCORD_GUILD_IDS=
+# Windows app login (OAuth2 page of the Developer Portal)
+DISCORD_CLIENT_SECRET=
 
 # Optional Cloudflare Realtime TURN fallback
 CF_TURN_KEY_ID=

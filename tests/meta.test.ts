@@ -1,25 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
 import { CandidateQueue, type IceCandidateTarget } from "../src/app/rtc";
-import { iceServers } from "../src/lib/ice";
+import { iceServers, turnUsage } from "../src/lib/ice";
 import { metaTags, originOf, roomMeta } from "../src/lib/meta";
 import { safeName } from "../src/lib/names";
 
 describe("roomMeta", () => {
-  it("describes a live room with its thumbnail and cache-buster", () => {
+  it("describes a live room with the banner", () => {
     const meta = roomMeta(
-      { hostName: "Joao", live: true, started: true, session: "k9", viewers: 3, hasThumb: true },
+      { hostName: "Joao", live: true, started: true, session: "k9", viewers: 3 },
       "https://peek.example",
       "abc123"
     );
-    expect(meta.title).toBe("Joao is sharing their screen");
-    expect(meta.description).toBe("3 people watching. Tap to watch, no login needed.");
-    expect(meta.image).toBe("https://peek.example/t/abc123/thumb.jpg?v=k9");
+    expect(meta.title).toBe("Joao está transmitindo a tela");
+    expect(meta.description).toBe("3 pessoas assistindo. Toque para assistir, sem login.");
+    expect(meta.image).toBe("https://peek.example/banner.png");
     expect(meta.themeColor).toBe("#da373c");
   });
 
   it("falls back to the banner when nothing is live", () => {
     const meta = roomMeta(null, "https://peek.example", "abc123");
-    expect(meta.title).toBe("Someone's screen");
+    expect(meta.title).toBe("Tela de Alguém");
     expect(meta.image).toBe("https://peek.example/banner.png");
     expect(metaTags(meta).find((t) => t.property === "og:image")?.content).toBe(meta.image);
   });
@@ -112,6 +112,60 @@ describe("iceServers", () => {
       username: "u",
       credential: "p"
     });
+  });
+
+  it("tags Cloudflare credentials with the identifier of the live", async () => {
+    const minted: unknown[] = [];
+    const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/graphql")) {
+        return Response.json({ data: { viewer: { accounts: [{ usage: [] }] } } });
+      }
+      minted.push(JSON.parse(String(init?.body)));
+      return Response.json({ iceServers: [] });
+    };
+    const env = {
+      CF_TURN_KEY_ID: "turn-key",
+      CF_TURN_API_TOKEN: "turn-token",
+      CF_ACCOUNT_ID: "a".repeat(32),
+      CF_ANALYTICS_API_TOKEN: "analytics-token"
+    };
+    await iceServers(env, Date.UTC(2026, 7, 24), fetcher, "keep-abc-v");
+    expect(minted).toEqual([{ ttl: 7200, customIdentifier: "keep-abc-v" }]);
+  });
+
+  it("treats a reading with any missing or impossible amount as unverified", async () => {
+    const env = {
+      CF_TURN_KEY_ID: "turn-key",
+      CF_TURN_API_TOKEN: "turn-token",
+      CF_ACCOUNT_ID: "a".repeat(32),
+      CF_ANALYTICS_API_TOKEN: "analytics-token"
+    };
+    const good = { sum: { egressBytes: 5 } };
+    /** A new fetcher each time, so no saved reading is reused. Sent as text: 1e999 reads as Infinity. */
+    const reading = (rows: string) =>
+      turnUsage(env, Date.UTC(2026, 7, 24), async () =>
+        new Response(`{"data":{"viewer":{"accounts":[{"usage":${rows}}]}}}`)
+      );
+    const bad = [
+      { sum: {} },
+      {},
+      null,
+      { sum: { egressBytes: null } },
+      { sum: { egressBytes: "900000000000" } },
+      { sum: { egressBytes: -1 } }
+    ].map((row) => JSON.stringify([good, row]));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const rows of [...bad, `[{"sum":{"egressBytes":1e999}}]`, `{}`]) {
+      expect(await reading(rows), rows).toMatchObject({ state: "unknown", usedBytes: null });
+    }
+    // The owner can tell this apart from a check that failed to arrive.
+    expect(log).toHaveBeenCalledWith(
+      JSON.stringify({ message: "TURN usage reading has a missing or invalid amount" })
+    );
+    log.mockRestore();
+    // No rows is a real answer: nothing was used.
+    expect(await reading("[]")).toMatchObject({ state: "ok", usedBytes: 0 });
+    expect(await reading(JSON.stringify([good, good]))).toMatchObject({ state: "ok", usedBytes: 10 });
   });
 
   it("does not mint TURN credentials after 750 GB of egress", async () => {

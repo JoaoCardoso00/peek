@@ -1,14 +1,22 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "peek",
+  "name": "keep",
   "main": "src/server.ts",
   "compatibility_date": "2025-09-02",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "RoomDO" }]
+    "bindings": [
+      { "name": "ROOMS", "class_name": "RoomDO" },
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" },
+      { "name": "USAGE", "class_name": "UsageDO" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RoomDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["DirectoryDO"] },
+    { "tag": "v3", "new_sqlite_classes": ["UsageDO"] }
+  ],
   "vars": {
     // Set PUBLIC_URL to your custom domain if the embed image URLs come out wrong behind a proxy.
     // TURN: either CF_TURN_KEY_ID + CF_TURN_API_TOKEN (secret) for Cloudflare's TURN,
@@ -16,7 +24,9 @@
     // Cloudflare TURN also requires CF_ACCOUNT_ID + CF_ANALYTICS_API_TOKEN so the
     // 31-day usage guard can fail closed before paid egress. This value may only
     // lower the built-in 750 GB ceiling.
-    "TURN_EGRESS_LIMIT_GB": "750"
+    "TURN_EGRESS_LIMIT_GB": "750",
+    // Text channel where the bot announces streams started in the Windows app.
+    "DISCORD_ANNOUNCE_CHANNEL_ID": "381453458328387594"
     // Discord: set DISCORD_PUBLIC_KEY, DISCORD_BOT_TOKEN, and DISCORD_GUILD_IDS
     // with `wrangler secret put` before deploying the private bot.
   }

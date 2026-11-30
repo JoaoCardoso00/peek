@@ -18,14 +18,18 @@ const getRoomPage = createServerFn({ method: "GET" })
   });
 
 export const Route = createFileRoute("/s/$id")({
+  // Rejected before the server function runs: a notFound thrown by its validator goes unhandled.
+  beforeLoad: ({ params }) => {
+    if (!ROOM_ID.test(params.id)) throw notFound();
+  },
   loader: ({ params }) => getRoomPage({ data: params.id }),
   head: ({ loaderData }) => ({ meta: loaderData ? metaTags(loaderData) : [] }),
   component: RoomPage,
   notFoundComponent: () => (
     <main className="stage" data-state="error">
       <section className="panel">
-        <h1>That link doesn't look right</h1>
-        <p className="lead">Check the link you were sent, or make your own at the home page.</p>
+        <h1>Este link parece errado</h1>
+        <p className="lead">Confira o link que você recebeu ou comece o seu com /share no Discord.</p>
       </section>
     </main>
   )

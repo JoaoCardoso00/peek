@@ -1,0 +1,154 @@
+name: build
+
+# Cada push testa e gera o executável portátil, em tarefas paralelas. Uma tag vX.Y.Z
+# também publica a Release, só se as duas passarem. Os caches são gravados pela `main`,
+# a única de onde as tags conseguem lê-los.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Variáveis do repositório (Settings > Secrets and variables > Actions > Variables).
+  KEEP_SERVER_URL: ${{ vars.KEEP_SERVER_URL }}
+  KEEP_GITHUB_REPOSITORY: ${{ github.repository }}
+  KEEP_UPDATE_PUBLIC_KEY: ${{ vars.KEEP_UPDATE_PUBLIC_KEY }}
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      # Sem informações de depuração: compila mais rápido e o cache fica menor.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: cargo-test-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          # Sem cache idêntico, parte do mais recente e recompila só o que mudou.
+          restore-keys: cargo-test-${{ runner.os }}-
+
+      - name: Testes
+        working-directory: app
+        run: cargo test --locked
+
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versão
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content app/Cargo.toml -Raw
+          $version = [regex]::Match($manifest, '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne "v$version") {
+              throw "A tag $env:GITHUB_REF_NAME não combina com a versão $version do Cargo.toml."
+            }
+            if (-not $env:KEEP_SERVER_URL) { throw "Defina a variável KEEP_SERVER_URL antes de publicar." }
+            if (-not $env:KEEP_UPDATE_PUBLIC_KEY) { throw "Defina KEEP_UPDATE_PUBLIC_KEY antes de publicar." }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+
+      - name: Licenças
+        shell: pwsh
+        run: ./scripts/third-party-licenses.ps1
+
+      - name: Compilar
+        working-directory: app
+        run: cargo build --release --locked
+
+      - name: Executável portátil
+        shell: pwsh
+        env:
+          KEEP_TEST_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item app/target/release/keep.exe dist/keep-portable.exe
+          $exe = Get-Item dist/keep-portable.exe
+          if ($exe.VersionInfo.FileVersion.Trim() -ne $env:KEEP_TEST_VERSION) { throw "Versão do executável não confere." }
+          if ($env:KEEP_UPDATE_PUBLIC_KEY) {
+            $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe.FullName))
+            if (-not $binary.Contains($env:KEEP_UPDATE_PUBLIC_KEY)) { throw "Chave pública ausente do executável." }
+          }
+
+      - name: Assinar manifesto de atualização
+        if: github.ref_type == 'tag'
+        working-directory: app
+        env:
+          KEEP_UPDATE_SIGNING_KEY: ${{ secrets.KEEP_UPDATE_SIGNING_KEY }}
+        run: cargo run --release --locked --example sign_update -- ../dist
+
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keep-portable
+          path: |
+            dist/keep-portable.exe
+            dist/update.json
+            dist/update.sig
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: keep-portable
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" keep-portable.exe update.json update.sig \
+            --repo "$GITHUB_REPOSITORY" --title "Keep $GITHUB_REF_NAME" --generate-notes --verify-tag
