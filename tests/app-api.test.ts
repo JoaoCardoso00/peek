@@ -99,6 +99,32 @@ describe("app login", () => {
   });
 });
 
+describe("app request size", () => {
+  it("limits the login request in bytes, before asking Discord anything", async () => {
+    const { calls, fetcher } = discord({});
+    // 3 000 letters, 6 000 bytes.
+    for (const refreshToken of ["é".repeat(3000), "a".repeat(5000)]) {
+      const response = await handleAppRequest(post("/api/app/oauth", { refreshToken }), bindings, fetcher);
+      expect(response.status).toBe(413);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("treats oversized room options as asking for nothing special", async () => {
+    const { calls, fetcher } = discord(goodRoutes);
+    const options = { listed: false, announce: false, padding: "x".repeat(5000) };
+    const response = await handleAppRequest(post("/api/app/rooms", options, "access"), bindings, fetcher);
+    expect(response.status).toBe(200);
+    // Announced and listed, as when nothing is asked.
+    expect(calls.some((call) => call.url.endsWith(`/channels/${CHANNEL}/messages`))).toBe(true);
+    const { roomId } = (await response.json()) as { roomId: string };
+    const room = bindings.ROOMS.get(bindings.ROOMS.idFromName(roomId));
+    expect(
+      await runInDurableObject(room, (_, state) => state.storage.get<{ listing?: unknown }>("state"))
+    ).toHaveProperty("listing.roomId", roomId);
+  });
+});
+
 describe("app rooms", () => {
   it("lets a member stream without being in a voice channel, under their name in that server", async () => {
     // Discord would answer 404 for the voice state; nothing asks for it.

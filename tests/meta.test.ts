@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CandidateQueue, type IceCandidateTarget } from "../src/app/rtc";
-import { iceServers } from "../src/lib/ice";
+import { iceServers, turnUsage } from "../src/lib/ice";
 import { metaTags, originOf, roomMeta } from "../src/lib/meta";
 import { safeName } from "../src/lib/names";
 
@@ -131,6 +131,41 @@ describe("iceServers", () => {
     };
     await iceServers(env, Date.UTC(2026, 7, 24), fetcher, "keep-abc-v");
     expect(minted).toEqual([{ ttl: 7200, customIdentifier: "keep-abc-v" }]);
+  });
+
+  it("treats a reading with any missing or impossible amount as unverified", async () => {
+    const env = {
+      CF_TURN_KEY_ID: "turn-key",
+      CF_TURN_API_TOKEN: "turn-token",
+      CF_ACCOUNT_ID: "a".repeat(32),
+      CF_ANALYTICS_API_TOKEN: "analytics-token"
+    };
+    const good = { sum: { egressBytes: 5 } };
+    /** A new fetcher each time, so no saved reading is reused. Sent as text: 1e999 reads as Infinity. */
+    const reading = (rows: string) =>
+      turnUsage(env, Date.UTC(2026, 7, 24), async () =>
+        new Response(`{"data":{"viewer":{"accounts":[{"usage":${rows}}]}}}`)
+      );
+    const bad = [
+      { sum: {} },
+      {},
+      null,
+      { sum: { egressBytes: null } },
+      { sum: { egressBytes: "900000000000" } },
+      { sum: { egressBytes: -1 } }
+    ].map((row) => JSON.stringify([good, row]));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const rows of [...bad, `[{"sum":{"egressBytes":1e999}}]`, `{}`]) {
+      expect(await reading(rows), rows).toMatchObject({ state: "unknown", usedBytes: null });
+    }
+    // The owner can tell this apart from a check that failed to arrive.
+    expect(log).toHaveBeenCalledWith(
+      JSON.stringify({ message: "TURN usage reading has a missing or invalid amount" })
+    );
+    log.mockRestore();
+    // No rows is a real answer: nothing was used.
+    expect(await reading("[]")).toMatchObject({ state: "ok", usedBytes: 0 });
+    expect(await reading(JSON.stringify([good, good]))).toMatchObject({ state: "ok", usedBytes: 10 });
   });
 
   it("does not mint TURN credentials after 750 GB of egress", async () => {

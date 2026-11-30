@@ -1,9 +1,12 @@
 import type { DirectoryDO } from "../do/directory";
+import { readText } from "./body";
 import type { RoomSnapshot } from "./meta";
 import { safeName } from "./names";
 
 export const DISCORD_API = "https://discord.com/api/v10";
 const EPHEMERAL = 1 << 6;
+/** Far above any command this bot receives; checked before the signature, which needs the whole body. */
+const MAX_INTERACTION_BYTES = 64 * 1024;
 /** The latest installer of the Windows app. APP_DOWNLOAD_URL overrides it. */
 export const APP_DOWNLOAD_URL = "https://github.com/lendasumida/keep-app/releases/latest";
 
@@ -49,8 +52,9 @@ export async function handleDiscordInteraction(
   bindings: DiscordBindings,
   background: (promise: Promise<unknown>) => void
 ): Promise<Response> {
-  const body = await request.text();
   if (!bindings.DISCORD_PUBLIC_KEY) return new Response("Discord is not configured.", { status: 503 });
+  const body = await readText(request, MAX_INTERACTION_BYTES);
+  if (body === null) return new Response("Request too large.", { status: 413 });
   if (!(await verifyDiscordSignature(request.headers, body, bindings.DISCORD_PUBLIC_KEY))) {
     return new Response("Bad request signature.", { status: 401 });
   }

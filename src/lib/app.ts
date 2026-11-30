@@ -11,6 +11,7 @@
  */
 import { GUILDS_HEADER } from "../do/directory";
 import type { UsageDO } from "../do/usage";
+import { readText } from "./body";
 import {
   DISCORD_API,
   configuredGuildIds,
@@ -68,8 +69,8 @@ async function exchangeToken(request: Request, bindings: AppBindings, fetcher: F
   const clientSecret = bindings.DISCORD_CLIENT_SECRET;
   if (!clientId || !clientSecret) return fail(503, "Discord login is not configured on this server.");
 
-  const text = await request.text();
-  if (text.length > MAX_BODY) return fail(413, "Request too large.");
+  const text = await readText(request, MAX_BODY);
+  if (text === null) return fail(413, "Request too large.");
   let body: { code?: unknown; codeVerifier?: unknown; refreshToken?: unknown };
   try {
     body = JSON.parse(text) ?? {};
@@ -180,9 +181,9 @@ async function createStreamRoom(request: Request, bindings: AppBindings, fetcher
 
 /** Streams are listed and announced unless the app says otherwise; older versions send less. */
 async function roomOptions(request: Request): Promise<{ listed: boolean; announce: boolean }> {
-  const text = await request.text();
+  const text = await readText(request, MAX_BODY);
   let body: { listed?: unknown; announce?: unknown } | null = null;
-  if (text && text.length <= MAX_BODY) {
+  if (text) {
     try {
       body = JSON.parse(text);
     } catch {

@@ -103,11 +103,18 @@ async function turnEgressBytes(env: IceEnv, now: number, fetcher: Fetcher): Prom
     const body = (await response.json()) as TurnAnalyticsResponse;
     if (body.errors?.length) return null;
     const usage = body.data?.viewer?.accounts?.[0]?.usage;
-    if (!usage) return null;
-    return usage.reduce((total, row) => {
-      const bytes = row.sum?.egressBytes;
-      return total + (typeof bytes === "number" && Number.isFinite(bytes) ? bytes : 0);
-    }, 0);
+    if (!Array.isArray(usage)) return null;
+    let total = 0;
+    for (const row of usage) {
+      const bytes = row?.sum?.egressBytes;
+      // A reading with holes would add up to less than was used: better not to trust any of it.
+      if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+        console.error(JSON.stringify({ message: "TURN usage reading has a missing or invalid amount" }));
+        return null;
+      }
+      total += bytes;
+    }
+    return total;
   } catch {
     return null;
   }

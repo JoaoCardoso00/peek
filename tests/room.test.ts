@@ -206,6 +206,96 @@ describe("room signaling", () => {
     await vi.waitFor(async () => expect(await stub.relayAccess("", pass)).toMatchObject({ relay: false }));
   });
 
+  it("gives each viewer connection a few relay credentials per hour", async () => {
+    const room = "relaylimit";
+    await issue(room);
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Host", session: "limit" });
+    await host.until("hosted");
+    const watch = async (key: string) => {
+      const viewer = await open(room, "viewer", "Ana", key);
+      return { viewer, pass: (await viewer.until("state")).pass as string };
+    };
+    const ana = await watch("ana_browser_key_123456");
+    const stub = roomStub(room);
+    const relay = async (pass: string, token = "") => (await stub.relayAccess(token, pass)).relay;
+
+    // Asked all at once: the count cannot be raced past.
+    const answers = await Promise.all(Array.from({ length: 8 }, () => relay(ana.pass)));
+    expect(answers.filter(Boolean)).toHaveLength(5);
+
+    // A new name does not start the count again.
+    ana.viewer.send({ type: "name", name: "Bia" });
+    await vi.waitFor(async () =>
+      expect(
+        await runInDurableObject(stub, (_, state) =>
+          state.getWebSockets("viewer").map((ws) => (ws.deserializeAttachment() as { name: string }).name)
+        )
+      ).toEqual(["Bia"])
+    );
+    expect(await relay(ana.pass)).toBe(false);
+
+    // Others are not affected, and neither is the streamer.
+    expect(await relay((await watch("other_browser_key_65432")).pass)).toBe(true);
+    for (let index = 0; index < 8; index += 1) expect(await relay("", TOKEN)).toBe(true);
+    // Nor is the streamer's token held back by a spent pass sent along with it.
+    expect(await relay(ana.pass, TOKEN)).toBe(true);
+
+    // An hour later the same connection may ask again.
+    await runInDurableObject(stub, (_, state) => {
+      for (const ws of state.getWebSockets("viewer")) {
+        const att = ws.deserializeAttachment() as { pass: string; relayedSince?: number };
+        if (att.pass === ana.pass) ws.serializeAttachment({ ...att, relayedSince: Date.now() - 60 * 60 * 1000 });
+      }
+    });
+    const later = await Promise.all(Array.from({ length: 8 }, () => relay(ana.pass)));
+    expect(later.filter(Boolean)).toHaveLength(5);
+  });
+
+  it("keeps the start time when the same live comes back, and renews it for a new one", async () => {
+    const room = "startkept";
+    await issue(room);
+    const stored = () =>
+      runInDurableObject(roomStub(room), (_, state) => state.storage.get<{ startedAt: number; live: boolean }>("state"));
+    /** Pretends the live started long ago, so that a new time cannot be mistaken for it. */
+    const backdate = () =>
+      runInDurableObject(roomStub(room), async (_, state) => {
+        const saved = await state.storage.get<Record<string, unknown>>("state");
+        await state.storage.put("state", { ...saved, startedAt: 1000 });
+      });
+    const goLive = async (session: string) => {
+      const host = await open(room, "host");
+      host.send({ type: "host", token: TOKEN, name: "Host", session });
+      await host.until("hosted");
+      return host;
+    };
+
+    const first = await goLive("one");
+    expect((await stored())!.startedAt).toBeGreaterThan(1000);
+    await backdate();
+    // A dropped connection, not a Stop: the live is still on while the host comes back.
+    first.ws.close(4000, "dropped");
+    await vi.waitFor(async () =>
+      expect(
+        await runInDurableObject(roomStub(room), (_, state) => state.storage.get<number>("hostEndsAt"))
+      ).toBeDefined()
+    );
+    const back = await goLive("one");
+    expect(await stored()).toMatchObject({ live: true, startedAt: 1000 });
+
+    // Another session replaces the live.
+    const other = await goLive("two");
+    expect((await stored())!.startedAt).toBeGreaterThan(1000);
+
+    // Stopped and started again, even with the same session, is a new live.
+    await backdate();
+    other.send({ type: "stop" });
+    await vi.waitFor(async () => expect(await stored()).toMatchObject({ live: false }));
+    await goLive("two");
+    expect((await stored())!.startedAt).toBeGreaterThan(1000);
+    back.ws.close(1000, "done");
+  });
+
   it("keeps only a few host connections that have not proved who they are", async () => {
     const room = "idlehosts";
     await issue(room);

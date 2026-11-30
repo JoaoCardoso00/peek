@@ -86,6 +86,22 @@ describe("fetchIceServers", () => {
     expect(calls).toEqual([{ "x-peek-pass": "old" }, { "x-peek-pass": "new" }]);
   });
 
+  it("keeps this live's credentials when a refresh comes back without the relay", async () => {
+    let answer: { iceServers: object[]; session: string } = { iceServers: [TURN], session: "s1" };
+    const fetcher = vi.fn(async () => Response.json(answer));
+    vi.stubGlobal("window", { location: { href: "https://keep.test/s/limited" } });
+    vi.stubGlobal("fetch", fetcher);
+    await fetchIceServers("limited", { session: "s1" });
+    // Refused, as a connection that asked too often is.
+    answer = { iceServers: [STUN], session: "s1" };
+    expect(await fetchIceServers("limited", { session: "s1", fresh: true })).toEqual([TURN]);
+    expect(await fetchIceServers("limited", { session: "s1" })).toEqual([TURN]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    // Another live: nothing carries over.
+    answer = { iceServers: [STUN], session: "s2" };
+    expect(await fetchIceServers("limited", { session: "s2" })).toEqual([STUN]);
+  });
+
   it("keeps the saved credentials if a refresh fails", async () => {
     server([TURN]);
     await fetchIceServers("flaky");

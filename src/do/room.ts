@@ -63,6 +63,9 @@ type ViewerAttachment = {
   publicId?: string;
   /** Shown to /api/ice to be given the relay, for as long as this connection lasts. */
   pass?: string;
+  /** How many times the pass was given the relay in the hour that began at `relayedSince`. */
+  relayed?: number;
+  relayedSince?: number;
   name: string;
 };
 type Attachment = HostAttachment | ViewerAttachment;
@@ -83,6 +86,9 @@ const DEFAULT_STATE: RoomState = {
 // This is a private friend-group deployment. The connection cap also bounds
 // how much already-issued TURN traffic can continue after the 750 GB cutoff.
 export const MAX_VIEWERS = 10;
+/** Relay credentials one viewer connection can be given per hour. */
+const RELAY_PER_PASS = 5;
+const RELAY_WINDOW_MS = 60 * 60 * 1000;
 /** Host connections waiting to prove who they are; more than this closes the oldest. */
 export const MAX_PENDING_HOSTS = 5;
 const IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -274,9 +280,30 @@ export class RoomDO extends DurableObject<Env> {
     if (!state.live) return { live: false };
     const session = state.session;
     const host = TOKEN.test(token) && state.tokenHash !== null && sameHash(state.tokenHash, await hashToken(token));
-    const relay = host || (pass !== "" && this.viewerSockets().some(({ att }) => att.pass === pass));
+    const relay = host || this.spendPass(pass);
     if (!relay || !state.usage) return { live: true, session, relay };
     return { live: true, session, relay, identifier: `keep-${state.usage.id}-${host ? "h" : "v"}` };
+  }
+
+  /**
+   * Whether this pass may be given the relay once more, counting it if so. A page asks once
+   * or a few times per connection and keeps what it gets for half an hour, so the limit is
+   * for a connection collecting credentials. Reading and counting happen with no wait between.
+   */
+  private spendPass(pass: string): boolean {
+    const viewer = pass === "" ? undefined : this.viewerSockets().find(({ att }) => att.pass === pass);
+    if (!viewer) return false;
+    const { ws, att } = viewer;
+    const now = Date.now();
+    const sameWindow = att.relayedSince !== undefined && now - att.relayedSince < RELAY_WINDOW_MS;
+    const relayed = sameWindow ? (att.relayed ?? 0) : 0;
+    if (relayed >= RELAY_PER_PASS) return false;
+    ws.serializeAttachment({
+      ...att,
+      relayed: relayed + 1,
+      relayedSince: sameWindow ? att.relayedSince : now
+    } satisfies ViewerAttachment);
+    return true;
   }
 
   async createFromDiscord(
@@ -563,11 +590,13 @@ export class RoomDO extends DurableObject<Env> {
         }
         ws.serializeAttachment({ role: "host", verified: true } satisfies HostAttachment);
         state.hostName = safeName(frame.name, state.hostName);
-        const session = String(frame.session ?? "");
-        state.session = SESSION.test(session) ? session : Date.now().toString(36);
+        const requested = String(frame.session ?? "");
+        const session = SESSION.test(requested) ? requested : Date.now().toString(36);
+        // The same session while the live is still on is that live coming back: it keeps its start.
+        if (!state.live || state.session !== session || state.startedAt === null) state.startedAt = Date.now();
+        state.session = session;
         await this.ctx.storage.delete("hostEndsAt");
         state.live = true;
-        state.startedAt = Date.now();
         state.hostId ??= state.listing?.hostId;
         // The same session is the same live coming back; a new one replaces it.
         const replaced = state.usage && state.usage.session !== state.session ? state.usage : undefined;

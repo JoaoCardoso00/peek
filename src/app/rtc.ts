@@ -29,7 +29,8 @@ export function fetchIceServers(
 ): Promise<RTCIceServer[]> {
   const usable =
     iceCache?.roomId === roomId && Date.now() - iceCache.at < ICE_REUSE_MS && (!session || iceCache.session === session);
-  const saved = usable ? iceCache!.servers : null;
+  const kept = usable ? iceCache! : null;
+  const saved = kept?.servers ?? null;
   if (saved && !fresh) return Promise.resolve(saved);
   // Viewers joining together share one request.
   const key = `${roomId} ${session ?? ""} ${pass ?? ""}`;
@@ -38,6 +39,10 @@ export function fetchIceServers(
     pending = requestIceServers(roomId, token, pass)
       .then((answer) => {
         const { servers } = answer;
+        // Refused the relay for the same live: the credentials already held still work.
+        if (kept && !hasTurnServer(servers) && answer.session !== undefined && answer.session === kept.session) {
+          return kept.servers;
+        }
         // STUN-only answers are never saved: the room may not be live yet.
         iceCache = hasTurnServer(servers) ? { roomId, session: answer.session, at: Date.now(), servers } : null;
         return servers;

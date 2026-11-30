@@ -91,6 +91,22 @@ describe("Discord interactions", () => {
     expect((await ask("somewhere-else")).data.components).toBeUndefined();
   });
 
+  it("refuses an oversized interaction, and still takes a large real one", async () => {
+    const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const bindings = {
+      DISCORD_PUBLIC_KEY: hex(new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey))),
+      ROOMS: {} as DurableObjectNamespace<RoomDO>
+    };
+    const send = async (padding: number) => {
+      const request = await signedRequest({ type: 1, padding: "x".repeat(padding) }, keys.privateKey);
+      return (await handleDiscordInteraction(request, bindings, () => undefined)).status;
+    };
+
+    // A member with every role a server can hold is a few kilobytes.
+    expect(await send(30_000)).toBe(200);
+    expect(await send(70_000)).toBe(413);
+  });
+
   it("builds live, waiting, and ended room cards", () => {
     const base = { hostName: "Ana", session: "s1", viewers: 0 };
     const waiting = discordRoomMessage({ ...base, live: false, started: false }, "https://peek.example/s/abc123");
