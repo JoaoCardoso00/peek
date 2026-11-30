@@ -69,7 +69,9 @@ describe("built app", () => {
   it("serves the privacy notice and keeps relay credentials for live rooms", async () => {
     const privacy = await SELF.fetch("https://peek.test/privacidade");
     expect(privacy.status).toBe(200);
-    expect(await privacy.text()).toContain("32 dias");
+    const notice = await privacy.text();
+    expect(notice).toContain("32 dias");
+    expect(notice).toContain("A sala é apagada depois de 7 dias sem uso.");
     const ws = await hostRoom("icelive", "Joao");
     const body = (await (await SELF.fetch("https://peek.test/api/ice?room=icelive")).json()) as { session?: string };
     expect(body.session).toBe("sess1");

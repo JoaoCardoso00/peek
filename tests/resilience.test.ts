@@ -110,7 +110,21 @@ describe("idle cleanup", () => {
     await runInDurableObject(stubFor(room), (instance) => instance.alarm());
     await runInDurableObject(stubFor(room), (instance) => instance.alarm());
     expect(await stored(room, "state")).toBeDefined();
-    expect((await stored<number>(room, "expiresAt"))! - Date.now()).toBeGreaterThan(29 * DAY_MS);
+    const left = (await stored<number>(room, "expiresAt"))! - Date.now();
+    expect(left).toBeGreaterThan(6 * DAY_MS);
+    expect(left).toBeLessThanOrEqual(7 * DAY_MS);
+  });
+
+  it("counts the seven days from the end of the live", async () => {
+    const room = "countsfromend";
+    const host = await goLive(room);
+    // As if the countdown that began with the live were almost over.
+    await runInDurableObject(stubFor(room), (_instance, ctx) => ctx.storage.put("expiresAt", Date.now() + 60_000));
+    host.send({ type: "stop" });
+    await vi.waitFor(async () =>
+      expect((await stored<number>(room, "expiresAt"))! - Date.now()).toBeGreaterThan(6 * DAY_MS)
+    );
+    host.ws.close(1000, "done");
   });
 
   it("deletes an empty room once the countdown is over", async () => {

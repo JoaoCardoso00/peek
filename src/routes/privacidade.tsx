@@ -23,7 +23,7 @@ function Privacy() {
         <h2>Quem transmite</h2>
         <ul>
           <li>O nome, a foto e o número da conta do Discord são usados para criar a sala.</li>
-          <li>A sala é apagada depois de 30 dias sem uso.</li>
+          <li>A sala é apagada depois de 7 dias sem uso.</li>
           <li>
             O consumo de retransmissão é registrado por live e ligado a quem transmitiu, separado entre a conexão de quem
             transmite e a soma das conexões de quem assiste. Parte dele depende da rede de quem assiste.

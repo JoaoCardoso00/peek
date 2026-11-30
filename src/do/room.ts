@@ -66,6 +66,8 @@ type ViewerAttachment = {
   /** How many times the pass was given the relay in the hour that began at `relayedSince`. */
   relayed?: number;
   relayedSince?: number;
+  /** Set when the connection closes: the socket may still be listed for a while. */
+  left?: boolean;
   name: string;
 };
 type Attachment = HostAttachment | ViewerAttachment;
@@ -91,7 +93,8 @@ const RELAY_PER_PASS = 5;
 const RELAY_WINDOW_MS = 60 * 60 * 1000;
 /** Host connections waiting to prove who they are; more than this closes the oldest. */
 export const MAX_PENDING_HOSTS = 5;
-const IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** How long an unused room is kept, so that its link and Discord card still say how it ended. */
+const IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FRAME = 64 * 1024;
 const DISCORD_SYNC_DELAY_MS = 750;
 /** Failed card updates back off 2 s, 4 s, 8 s, 16 s, 32 s, then give up until the next change. */
@@ -141,7 +144,7 @@ export class RoomDO extends DurableObject<Env> {
     const out: Array<{ ws: WebSocket; att: ViewerAttachment }> = [];
     for (const ws of this.ctx.getWebSockets("viewer")) {
       const att = this.attachment(ws);
-      if (att?.role === "viewer") out.push({ ws, att });
+      if (att?.role === "viewer" && !att.left) out.push({ ws, att });
     }
     return out;
   }
@@ -197,6 +200,8 @@ export class RoomDO extends DurableObject<Env> {
     await this.save(state);
     for (const { ws } of this.viewerSockets()) this.send(ws, { type: "ended" });
     this.changed();
+    // The countdown that deletes the room starts over from the end of the live.
+    await this.touch();
     if (usage) await this.recordUsage((ledger) => ledger.ended(usage.id));
   }
 
@@ -442,6 +447,13 @@ export class RoomDO extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    // Answering the goodbye finishes closing the socket; until then it can still be listed.
+    // 1005, 1006 and 1015 only describe a close and cannot be sent.
+    try {
+      ws.close([1005, 1006, 1015].includes(code) ? 1000 : code, "bye");
+    } catch {
+      // Already closed.
+    }
     await this.leave(ws, DELIBERATE_CLOSE.has(code));
   }
 
@@ -548,7 +560,8 @@ export class RoomDO extends DurableObject<Env> {
       await this.arm();
       return;
     }
-    // The closed socket is already gone from getWebSockets(), so lists are fresh.
+    // getWebSockets() may still return the closing socket: mark it so no list counts it.
+    ws.serializeAttachment({ ...att, left: true } satisfies ViewerAttachment);
     const host = this.hostSocket();
     if (host) this.send(host, { type: "viewer-left", id: att.id });
     this.broadcastViewers();

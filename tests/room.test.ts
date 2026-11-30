@@ -206,6 +206,44 @@ describe("room signaling", () => {
     await vi.waitFor(async () => expect(await stub.relayAccess("", pass)).toMatchObject({ relay: false }));
   });
 
+  it("does not count a viewer who is leaving, even while the socket is still listed", async () => {
+    const room = "whoisleft";
+    await issue(room);
+    const host = await open(room, "host");
+    host.send({ type: "host", token: TOKEN, name: "Host", session: "left" });
+    await host.until("hosted");
+    const ana = await open(room, "viewer", "Ana", "ana_browser_key_123456");
+    const pass = (await ana.until("state")).pass as string;
+    await (await open(room, "viewer", "Bia", "bia_browser_key_123456")).until("state");
+    const names = (frame: Frame) => (frame.viewers as Array<{ name: string }>).map((v) => v.name);
+    // Both are in before either leaves.
+    while (names(await host.until("viewers")).length < 2);
+
+    // Cloudflare may still return a closing socket from getWebSockets while it says goodbye.
+    // Calling the handler on a listed socket stands for that.
+    const stub = roomStub(room);
+    await runInDurableObject(stub, async (instance, state) => {
+      const leaving = state
+        .getWebSockets("viewer")
+        .find((ws) => (ws.deserializeAttachment() as { name: string }).name === "Ana")!;
+      await instance.webSocketClose(leaving, 1001);
+    });
+    await host.until("viewer-left");
+    expect(names(await host.until("viewers"))).toEqual(["Bia"]);
+    expect(await snapshot(room)).toMatchObject({ viewers: 1 });
+    expect(await stub.relayAccess("", pass)).toMatchObject({ relay: false });
+  });
+  it("answers the goodbye of whoever closes, so the socket does not linger", async () => {
+    const room = "goodbyes";
+    await issue(room);
+    const viewer = await open(room, "viewer", "Ana");
+    await viewer.until("state");
+    const closed = new Promise<number>((resolve) => viewer.ws.addEventListener("close", (e) => resolve(e.code)));
+    viewer.ws.close(4000, "done");
+    const timeout = new Promise<string>((resolve) => setTimeout(() => resolve("no answer"), 1000));
+    expect(await Promise.race([closed, timeout])).toBe(4000);
+  });
+
   it("gives each viewer connection a few relay credentials per hour", async () => {
     const room = "relaylimit";
     await issue(room);

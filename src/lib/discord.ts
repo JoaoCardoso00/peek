@@ -212,7 +212,7 @@ export function discordRoomMessage(snapshot: RoomSnapshot, roomUrl: string) {
       ? "1 person watching"
       : `${snapshot.viewers} people watching`
     : snapshot.started
-      ? "They can start again from the same private link."
+      ? "They can start again from the same private link for up to 7 days."
       : "Waiting for the stream to start.";
 
   return {

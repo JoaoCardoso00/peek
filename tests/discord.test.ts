@@ -120,6 +120,8 @@ describe("Discord interactions", () => {
       description: "2 people watching"
     });
     expect(ended.embeds[0]!.title).toBe("Stream ended");
+    // The room, and with it the link, is deleted after a week without use.
+    expect(ended.embeds[0]!.description).toBe("They can start again from the same private link for up to 7 days.");
   });
 
   it("puts the sharer's photo beside their name and leaves the stream picture out", () => {
